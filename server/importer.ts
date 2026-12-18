@@ -16,6 +16,11 @@ import {
   sha256,
   WORKSPACES_DIR,
 } from './db.ts';
+import { resolveSafePath, validateLocalImportDirectory } from './security.ts';
+
+const MAX_IMPORT_FILES = 500;
+const MAX_IMPORT_TOTAL_BYTES = 25 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024;
 
 interface ImportedFileEntry {
   relativePath: string;
@@ -174,48 +179,89 @@ export function importProjectWorkspace(params: {
   if (params.origin === 'imported_zip' && params.zipBase64) {
     const zipFile = path.join(wsPath, '__upload.zip');
     const cleanB64 = params.zipBase64.replace(/^data:[^;]+;base64,/, '');
-    fs.writeFileSync(zipFile, Buffer.from(cleanB64, 'base64'));
-    // Extract safely via Python zipfile with path-traversal protection
+    const zipBuf = Buffer.from(cleanB64, 'base64');
+    if (zipBuf.length > 12 * 1024 * 1024) {
+      throw new Error('El archivo ZIP excede el límite máximo permitido (12 MB).');
+    }
+    fs.writeFileSync(zipFile, zipBuf);
+    // Extract safely via Python zipfile with path-traversal, symlink, and ZIP-bomb protection
     const extractor = `
-import os, sys, zipfile
-zf_path, dest = sys.argv[1], os.path.abspath(sys.argv[2])
+import os, stat, sys, zipfile
+zf_path, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+max_files, max_total = int(sys.argv[3]), int(sys.argv[4])
+count, total = 0, 0
 with zipfile.ZipFile(zf_path, 'r') as zf:
     for member in zf.infolist():
         if member.is_dir(): continue
+        mode = (member.external_attr >> 16) & 0o170000
+        if mode == stat.S_IFLNK:
+            raise RuntimeError("Enlace simbólico bloqueado en ZIP: " + member.filename)
+        count += 1
+        if count > max_files:
+            raise RuntimeError("Límite de archivos excedido en ZIP")
         target = os.path.abspath(os.path.join(dest, member.filename))
         if not target.startswith(dest + os.sep):
             raise RuntimeError("Path traversal bloqueado en ZIP: " + member.filename)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with zf.open(member) as src, open(target, 'wb') as out:
-            out.write(src.read())
+            while True:
+                chunk = src.read(65536)
+                if not chunk: break
+                total += len(chunk)
+                if total > max_total:
+                    raise RuntimeError("Límite de tamaño descomprimido excedido (ZIP bomb guard)")
+                out.write(chunk)
 `;
-    execFileSync('python3', ['-c', extractor, zipFile, wsPath], { timeout: 10000 });
+    execFileSync(
+      'python3',
+      ['-c', extractor, zipFile, wsPath, String(MAX_IMPORT_FILES), String(MAX_IMPORT_TOTAL_BYTES)],
+      { timeout: 10000 },
+    );
     fs.unlinkSync(zipFile);
   } else if (params.origin === 'imported_local' && params.localPath) {
-    const resolved = path.resolve(params.localPath);
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      throw new Error(`La ruta local no existe o no es un directorio: ${params.localPath}`);
-    }
+    const safeRoot = validateLocalImportDirectory(params.localPath);
+    let copiedCount = 0;
+    let copiedBytes = 0;
     const copyFiltered = (src: string, dst: string) => {
       fs.mkdirSync(dst, { recursive: true });
       for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
         if (['node_modules', '.git', '.nova-data', '__pycache__', 'dist', 'target'].includes(entry.name)) {
           continue;
         }
         const s = path.join(src, entry.name);
-        const d = path.join(dst, entry.name);
-        if (entry.isDirectory()) copyFiltered(s, d);
-        else if (entry.isFile()) fs.copyFileSync(s, d);
+        const d = resolveSafePath(wsPath, path.relative(safeRoot, s));
+        if (entry.isDirectory()) {
+          copyFiltered(s, d);
+        } else if (entry.isFile()) {
+          const st = fs.statSync(s);
+          if (st.size > MAX_SINGLE_FILE_BYTES) continue;
+          copiedCount += 1;
+          copiedBytes += st.size;
+          if (copiedCount > MAX_IMPORT_FILES || copiedBytes > MAX_IMPORT_TOTAL_BYTES) {
+            throw new Error('El directorio local excede los límites de archivos o tamaño de NOVA.');
+          }
+          fs.copyFileSync(s, d);
+        }
       }
     };
-    copyFiltered(resolved, wsPath);
+    copyFiltered(safeRoot, wsPath);
   } else if (Array.isArray(params.files) && params.files.length > 0) {
+    if (params.files.length > MAX_IMPORT_FILES) {
+      throw new Error(`Demasiados archivos enviados (máximo ${MAX_IMPORT_FILES}).`);
+    }
+    let totalBytes = 0;
     for (const f of params.files) {
-      const safeRel = f.relativePath.replace(/^\/+/, '');
-      const target = path.resolve(wsPath, safeRel);
-      if (!target.startsWith(wsPath + path.sep)) {
-        throw new Error(`Ruta insegura rechazada: ${f.relativePath}`);
+      const byteLen = Buffer.byteLength(f.content || '', 'utf8');
+      if (byteLen > MAX_SINGLE_FILE_BYTES) {
+        throw new Error(`Archivo ${f.relativePath} excede el límite de 2 MB.`);
       }
+      totalBytes += byteLen;
+      if (totalBytes > MAX_IMPORT_TOTAL_BYTES) {
+        throw new Error('El tamaño total de los archivos excede el límite de 25 MB.');
+      }
+      const safeRel = f.relativePath.replace(/^\/+/, '');
+      const target = resolveSafePath(wsPath, safeRel);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, f.content, 'utf8');
     }
@@ -227,6 +273,7 @@ with zipfile.ZipFile(zf_path, 'r') as zf:
   const foundFiles: string[] = [];
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
       if (['node_modules', '.git', '__pycache__', 'dist'].includes(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);

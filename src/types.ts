@@ -168,6 +168,7 @@ export interface DependencyFinding {
   recommendedAlternative: string;
   estimatedGain: string;
   applied: boolean;
+  installStatus?: string | null;
 }
 
 export interface TurboLayerState {
@@ -204,6 +205,7 @@ export interface WebOptimizationReport {
   optimizedRequestCount: number;
   originalLoadScoreMs: number;
   optimizedLoadScoreMs: number;
+  measurementMode?: 'http_measured' | 'static_assets_only';
   assets: WebAssetAnalysis[];
   applied: boolean;
 }
@@ -326,6 +328,7 @@ export interface SystemOverview {
     brotli: boolean;
     gzip: boolean;
     http2: boolean;
+    http2Port?: number | null;
     http3: boolean;
     sqlite: boolean;
     geminiConfigured: boolean;
@@ -378,6 +381,10 @@ export interface LivePageComparison {
   optimizedBytes: number;
   originalTtfbMs: number;
   optimizedTtfbMs: number;
+  originalLoadMs?: number;
+  optimizedLoadMs?: number;
+  originalRequests?: number;
+  optimizedRequests?: number;
   savingsPercent: number;
 }
 
@@ -388,3 +395,8 @@ export interface ConsoleCommandResult {
   executedAt: string;
 }
 
+export interface AuthStatus {
+  initialized: boolean;
+  authenticated: boolean;
+  source: 'env' | 'db' | 'unconfigured';
+}

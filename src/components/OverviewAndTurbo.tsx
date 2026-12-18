@@ -30,6 +30,9 @@ import type {
 interface HttpBenchResult {
   moduleName: string;
   concurrency: number;
+  protocolBaseline?: string;
+  protocolTurbo?: string;
+  encodingTurbo?: string;
   baselineTotalMs: number;
   baselineBytes: number;
   turboCoalescedMs: number;
@@ -81,6 +84,8 @@ interface OverviewAndTurboProps {
   samples: ProfilerSample[];
   auditLogs: AuditEntry[];
   busyAction: string | null;
+  authToken: string;
+  onRequireAuth: () => void;
   onNavigate: (view: string) => void;
   onRunProfile: () => Promise<void>;
   onUpdateTurbo: (patch: Partial<TurboLayerState>) => Promise<void>;
@@ -99,6 +104,8 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
   samples,
   auditLogs,
   busyAction,
+  authToken,
+  onRequireAuth,
   onNavigate,
   onRunProfile,
   onUpdateTurbo,
@@ -166,10 +173,43 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
     if (res) setLastProbe(res);
   };
 
+  const adminFetch = (url: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers || {});
+    if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+    return fetch(url, { ...init, headers });
+  };
+
+  const handleExportJson = async () => {
+    if (!authToken) {
+      onRequireAuth();
+      return;
+    }
+    setLocalBusy('export');
+    try {
+      const res = await adminFetch(`/api/projects/${project.id}/export`);
+      if (res.status === 401) {
+        onRequireAuth();
+        return;
+      }
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `${project.id}-nova-report.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+    } finally {
+      setLocalBusy(null);
+    }
+  };
+
   const runLoadSimulator = async () => {
     setLocalBusy('load');
     try {
-      const res = await fetch(`/api/projects/${project.id}/load-test`, {
+      const res = await adminFetch(`/api/projects/${project.id}/load-test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -179,6 +219,10 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
           privateAuth: loadPrivateAuth,
         }),
       });
+      if (res.status === 401) {
+        onRequireAuth();
+        return;
+      }
       if (res.ok) {
         setLoadResult((await res.json()) as LoadTestResult);
         await onRefresh();
@@ -191,11 +235,15 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
   const runSqlBenchAction = async (action: 'measure' | 'create' | 'drop') => {
     setLocalBusy('sql');
     try {
-      const res = await fetch('/api/data/sql-bench', {
+      const res = await adminFetch('/api/data/sql-bench', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
+      if (res.status === 401) {
+        onRequireAuth();
+        return;
+      }
       if (res.ok) setSqlBench((await res.json()) as SqlBenchResult);
     } finally {
       setLocalBusy(null);
@@ -205,7 +253,11 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
   const runPreviewCompare = async () => {
     setLocalBusy('preview');
     try {
-      const res = await fetch(`/api/projects/${project.id}/preview-compare`, { method: 'POST' });
+      const res = await adminFetch(`/api/projects/${project.id}/preview-compare`, { method: 'POST' });
+      if (res.status === 401) {
+        onRequireAuth();
+        return;
+      }
       if (res.ok) {
         setPreviewCompare((await res.json()) as LivePageComparison);
         await onRefresh();
@@ -236,7 +288,11 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
   const runCacheLayersDiag = async () => {
     setLocalBusy('cache-diag');
     try {
-      const res = await fetch(`/api/projects/${project.id}/cache/layers-diag`, { method: 'POST' });
+      const res = await adminFetch(`/api/projects/${project.id}/cache/layers-diag`, { method: 'POST' });
+      if (res.status === 401) {
+        onRequireAuth();
+        return;
+      }
       if (res.ok) {
         const data = (await res.json()) as { dbUncachedMs: number; dbCachedMs: number };
         setCacheDiag(data);
@@ -534,14 +590,15 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
             <FileCode2 className="w-4 h-4 text-blue-500" />
             {busyAction === 'web-opt' ? 'Optimizando Assets...' : 'Optimizar Frontend (esbuild + Brotli)'}
           </button>
-          <a
-            href={`/api/projects/${project.id}/export`}
-            download
-            className="px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-2"
+          <button
+            type="button"
+            onClick={handleExportJson}
+            disabled={localBusy !== null}
+            className="px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer"
           >
             <Download className="w-4 h-4 text-emerald-500" />
             Exportar Reporte JSON
-          </a>
+          </button>
         </div>
       </header>
 
@@ -554,7 +611,9 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
               <Activity className="w-4 h-4 text-blue-500" /> NOVA HTTP
             </div>
             <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-              HTTP/1.1 · H2
+              {overview.capabilities.http2
+                ? `HTTP/1.1 · h2 (TLS:${overview.capabilities.http2Port})`
+                : 'HTTP/1.1'}
             </span>
           </div>
           <div className="space-y-2.5 text-xs">
@@ -737,7 +796,9 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
               </div>
             </div>
             <div className="p-4 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-md">
-              <div className="text-xs text-slate-500 dark:text-slate-400">Ola 1 (Coalescing en vuelo + Brotli)</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Ola 1 ({httpBench.protocolTurbo || 'http/1.1'} · Coalescing + {httpBench.encodingTurbo || 'br'})
+              </div>
               <div className="mt-1 text-xl font-mono font-semibold tabular-nums text-blue-600 dark:text-blue-400">
                 {httpBench.turboCoalescedMs} ms
               </div>
@@ -746,7 +807,9 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
               </div>
             </div>
             <div className="p-4 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-md">
-              <div className="text-xs text-slate-500 dark:text-slate-400">Ola 2 (NOVA CACHE caliente + Brotli)</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Ola 2 ({httpBench.protocolTurbo || 'http/1.1'} · NOVA CACHE + {httpBench.encodingTurbo || 'br'})
+              </div>
               <div className="mt-1 text-xl font-mono font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
                 {httpBench.turboCachedMs} ms
               </div>
@@ -794,9 +857,11 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Carga inicial estimada</div>
+                  <div className="text-xs text-slate-500">Carga HTTP medida</div>
                   <div className="font-mono font-semibold tabular-nums text-blue-600 dark:text-blue-400">
-                    {project.webReport.originalLoadScoreMs} ms → {project.webReport.optimizedLoadScoreMs} ms
+                    {project.webReport.measurementMode === 'http_measured' || project.webReport.originalLoadScoreMs > 0
+                      ? `${project.webReport.originalLoadScoreMs} ms → ${project.webReport.optimizedLoadScoreMs} ms`
+                      : 'Medir página primero'}
                   </div>
                 </div>
               </div>
@@ -865,7 +930,7 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
               </div>
 
               {previewCompare && (
-                <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md grid grid-cols-3 gap-3 text-xs font-mono tabular-nums">
+                <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono tabular-nums">
                   <div>
                     <div className="text-slate-500 font-sans">Transferencia HTTP real</div>
                     <div className="text-slate-900 dark:text-white font-semibold">
@@ -873,9 +938,15 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
                     </div>
                   </div>
                   <div>
-                    <div className="text-slate-500 font-sans">TTFB medido</div>
+                    <div className="text-slate-500 font-sans">TTFB / Carga total</div>
                     <div className="text-blue-600 dark:text-blue-400 font-semibold">
-                      {previewCompare.originalTtfbMs} ms → {previewCompare.optimizedTtfbMs} ms
+                      {previewCompare.originalLoadMs ?? previewCompare.originalTtfbMs} ms → {previewCompare.optimizedLoadMs ?? previewCompare.optimizedTtfbMs} ms
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-sans">Peticiones iniciales</div>
+                    <div className="text-slate-900 dark:text-white font-semibold">
+                      {previewCompare.originalRequests ?? '—'} → {previewCompare.optimizedRequests ?? '—'}
                     </div>
                   </div>
                   <div>

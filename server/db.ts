@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -106,7 +107,9 @@ db.exec(`
     issue TEXT NOT NULL,
     recommended_alternative TEXT NOT NULL,
     estimated_gain TEXT NOT NULL,
-    applied INTEGER NOT NULL DEFAULT 0
+    applied INTEGER NOT NULL DEFAULT 0,
+    rollback_spec TEXT,
+    install_status TEXT
   );
 
   CREATE TABLE IF NOT EXISTS proposals (
@@ -208,11 +211,17 @@ export function defaultLanguageWeights(): LanguageWeights {
   };
 }
 
-// Ensure older local DB files get the language_weights column safely
-try {
-  db.exec('ALTER TABLE projects ADD COLUMN language_weights TEXT');
-} catch {
-  // Column already exists
+// Ensure older local DB files get newer columns safely
+for (const alterSql of [
+  'ALTER TABLE projects ADD COLUMN language_weights TEXT',
+  'ALTER TABLE dependency_findings ADD COLUMN rollback_spec TEXT',
+  'ALTER TABLE dependency_findings ADD COLUMN install_status TEXT',
+]) {
+  try {
+    db.exec(alterSql);
+  } catch {
+    // Column already exists
+  }
 }
 
 export function getLanguageWeights(projectId: string): LanguageWeights {
@@ -336,13 +345,175 @@ export function recordProfilerSample(sample: Omit<ProfilerSample, 'id' | 'create
   return full;
 }
 
+function createRealPngAsset(outPath: string, width: number, height: number, gradStart: string, gradEnd: string, label: string): void {
+  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 200) return;
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  try {
+    execFileSync(
+      'convert',
+      [
+        '-size',
+        `${width}x${height}`,
+        `gradient:${gradStart}-${gradEnd}`,
+        '-gravity',
+        'center',
+        '-fill',
+        'white',
+        '-pointsize',
+        String(Math.max(18, Math.round(height / 10))),
+        '-annotate',
+        '+0+0',
+        label,
+        outPath,
+      ],
+      { stdio: 'ignore', timeout: 5000 },
+    );
+    return;
+  } catch {
+    // Minimal deterministic valid PNG fallback (solid RGBA via ffmpeg or raw header)
+    try {
+      execFileSync(
+        'ffmpeg',
+        ['-y', '-f', 'lavfi', '-i', `color=c=${gradStart}:s=${width}x${height}`, '-frames:v', '1', outPath],
+        { stdio: 'ignore', timeout: 5000 },
+      );
+      return;
+    } catch {
+      // 1x1 valid PNG fallback if neither image tool exists
+      const fallbackPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        'base64',
+      );
+      fs.writeFileSync(outPath, fallbackPng);
+    }
+  }
+}
+
+export function ensureReferenceWebAssets(wsPath = path.join(WORKSPACES_DIR, 'py-commerce-engine')): void {
+  const webDir = path.join(wsPath, 'public');
+  const assetsDir = path.join(webDir, 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+
+  const sampleHtml = `<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Storefront Python — Catálogo</title>
+    <link rel="stylesheet" href="assets/styles.css" />
+    <script src="assets/vendor-legacy.js"></script>
+    <script src="assets/app.js"></script>
+  </head>
+  <body>
+    <main id="catalog-root">
+      <!-- Encabezado principal del catálogo -->
+      <h1>Catálogo Principal PyCommerce</h1>
+      <p>Ejemplo storefront servido directamente desde el workspace real.</p>
+      <img src="assets/hero-banner.png" width="1200" height="480" alt="Banner" />
+      <img src="assets/product-1.png" width="600" height="600" alt="Producto 1" />
+      <img src="assets/product-2.png" width="600" height="600" alt="Producto 2" />
+    </main>
+  </body>
+</html>
+`;
+
+  const sampleCss = `/* Hoja de estilos sin minificar del proyecto Python */
+body {
+  margin: 0;
+  padding: 0;
+  font-family: system-ui, -apple-system, sans-serif;
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+.unused-legacy-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.72);
+  display: none;
+}
+
+#catalog-root {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 32px 24px;
+}
+
+#catalog-root img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+`;
+
+  const vendorJs = `// Librería auxiliar del catálogo sin minificar (se carga antes de app.js)
+var NovaCatalogVendor = (function () {
+  var defaultCurrency = 'USD';
+  function normalizePrice(value) {
+    var num = Number(value || 0);
+    return Number.isFinite(num) ? num : 0;
+  }
+  return {
+    defaultCurrency: defaultCurrency,
+    normalizePrice: normalizePrice,
+  };
+})();
+`;
+
+  const sampleJs = `// Script principal sin minificar con helpers repetidos y código muerto
+function formatCatalogCurrency(amount, currencySymbol) {
+  var symbol = currencySymbol || (typeof NovaCatalogVendor !== 'undefined' ? NovaCatalogVendor.defaultCurrency : '$');
+  var normalized = Number(amount || 0).toFixed(2);
+  return symbol + ' ' + normalized;
+}
+
+function deadLegacyTracker(eventPayload) {
+  if (false) {
+    console.log('never-runs', eventPayload);
+  }
+}
+
+function initStorefrontCatalog(items) {
+  var list = Array.isArray(items) ? items : [];
+  var total = 0;
+  for (var i = 0; i < list.length; i++) {
+    var val = typeof NovaCatalogVendor !== 'undefined' ? NovaCatalogVendor.normalizePrice(list[i].price) : Number(list[i].price || 0);
+    total += val;
+  }
+  return {
+    count: list.length,
+    formattedTotal: formatCatalogCurrency(total, 'USD'),
+  };
+}
+`;
+
+  const indexPath = path.join(webDir, 'index.html');
+  if (!fs.existsSync(indexPath) || fs.readFileSync(indexPath, 'utf8').includes('href="/assets/styles.css"')) {
+    fs.writeFileSync(indexPath, sampleHtml, 'utf8');
+  }
+  if (!fs.existsSync(path.join(assetsDir, 'styles.css'))) {
+    fs.writeFileSync(path.join(assetsDir, 'styles.css'), sampleCss, 'utf8');
+  }
+  if (!fs.existsSync(path.join(assetsDir, 'vendor-legacy.js'))) {
+    fs.writeFileSync(path.join(assetsDir, 'vendor-legacy.js'), vendorJs, 'utf8');
+  }
+  if (!fs.existsSync(path.join(assetsDir, 'app.js'))) {
+    fs.writeFileSync(path.join(assetsDir, 'app.js'), sampleJs, 'utf8');
+  }
+  createRealPngAsset(path.join(assetsDir, 'hero-banner.png'), 1200, 480, '#1e3a8a', '#0ea5e9', 'PyCommerce Banner');
+  createRealPngAsset(path.join(assetsDir, 'product-1.png'), 600, 600, '#0f766e', '#14b8a6', 'Product 01');
+  createRealPngAsset(path.join(assetsDir, 'product-2.png'), 600, 600, '#334155', '#64748b', 'Product 02');
+}
+
 export function seedReferenceProject(): void {
   seedSqlBenchItems();
-  const existing = db.prepare('SELECT id FROM projects WHERE id = ?').get('py-commerce-engine');
-  if (existing) return;
-
   const projectId = 'py-commerce-engine';
   const wsPath = path.join(WORKSPACES_DIR, projectId);
+  const existing = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+  if (existing) {
+    ensureReferenceWebAssets(wsPath);
+    return;
+  }
+
   const pySrcDir = path.join(wsPath, 'app');
   const webDir = path.join(wsPath, 'public');
   fs.mkdirSync(pySrcDir, { recursive: true });
@@ -461,82 +632,11 @@ requests==2.28.1
 jsonschema==4.17.3
 `;
 
-  const sampleHtml = `<!doctype html>
-<html lang="es">
-  <head>
-    <meta charset="UTF-8" />
-    <title>Storefront Python — Catálogo</title>
-    <link rel="stylesheet" href="/assets/styles.css" />
-    <script src="/assets/vendor-legacy.js"></script>
-    <script src="/assets/app.js"></script>
-  </head>
-  <body>
-    <main id="catalog-root">
-      <h1>Catálogo Principal</h1>
-      <img src="/assets/hero-banner.png" width="1200" height="480" alt="Banner" />
-      <img src="/assets/product-1.png" width="600" height="600" alt="Producto 1" />
-      <img src="/assets/product-2.png" width="600" height="600" alt="Producto 2" />
-    </main>
-  </body>
-</html>
-`;
-
-  const sampleCss = `/* Hoja de estilos sin minificar del proyecto Python */
-body {
-  margin: 0;
-  padding: 0;
-  font-family: system-ui, sans-serif;
-  background-color: #f8fafc;
-  color: #0f172a;
-}
-
-.unused-legacy-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(15, 23, 42, 0.72);
-  display: none;
-}
-
-#catalog-root {
-  max-width: 1120px;
-  margin: 0 auto;
-  padding: 32px 24px;
-}
-`;
-
-  const sampleJs = `// Script principal sin minificar con helpers repetidos y comentarios extensos
-function formatCatalogCurrency(amount, currencySymbol) {
-  var symbol = currencySymbol || '$';
-  var normalized = Number(amount || 0).toFixed(2);
-  return symbol + ' ' + normalized;
-}
-
-function deadLegacyTracker(eventPayload) {
-  if (false) {
-    console.log('never-runs', eventPayload);
-  }
-}
-
-function initStorefrontCatalog(items) {
-  var list = Array.isArray(items) ? items : [];
-  var total = 0;
-  for (var i = 0; i < list.length; i++) {
-    total += Number(list[i].price || 0);
-  }
-  return {
-    count: list.length,
-    formattedTotal: formatCatalogCurrency(total, 'USD'),
-  };
-}
-`;
-
   fs.writeFileSync(path.join(pySrcDir, 'scoring.py'), scoringPythonCode, 'utf8');
   fs.writeFileSync(path.join(pySrcDir, 'inventory_search.py'), searchPythonCode, 'utf8');
   fs.writeFileSync(path.join(pySrcDir, 'catalog_serializer.py'), catalogPythonCode, 'utf8');
   fs.writeFileSync(path.join(wsPath, 'requirements.txt'), requirementsTxt, 'utf8');
-  fs.writeFileSync(path.join(webDir, 'index.html'), sampleHtml, 'utf8');
-  fs.writeFileSync(path.join(webDir, 'styles.css'), sampleCss, 'utf8');
-  fs.writeFileSync(path.join(webDir, 'app.js'), sampleJs, 'utf8');
+  ensureReferenceWebAssets(wsPath);
 
   const now = new Date().toISOString();
   const turbo = defaultTurboState();
@@ -857,6 +957,7 @@ function hydrateProject(row: Record<string, unknown>): ProjectRecord {
     recommendedAlternative: String(d.recommended_alternative),
     estimatedGain: String(d.estimated_gain),
     applied: Number(d.applied) === 1,
+    installStatus: d.install_status ? String(d.install_status) : null,
   }));
 
   const propRows = db.prepare('SELECT * FROM proposals WHERE project_id = ? ORDER BY created_at DESC').all(projectId);

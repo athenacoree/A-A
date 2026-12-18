@@ -1,16 +1,15 @@
 import { GoogleGenAI } from '@google/genai';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import dns from 'node:dns';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-import tls from 'node:tls';
 import zlib from 'node:zlib';
 import * as esbuild from 'esbuild';
 import type {
   BenchmarkMetrics,
   CacheStats,
   CodeSecurityFinding,
+  DependencyFinding,
   LanguageWeights,
   ModuleRecord,
   ModuleVersion,
@@ -24,6 +23,7 @@ import type {
   WorkspaceFileEntry,
 } from '../src/types.ts';
 import { addAuditLog, addSecurityEvent, db, defaultLanguageWeights, getProjectById, sha256 } from './db.ts';
+import { buildAstDrivenCandidate } from './engine.ts';
 import {
   benchmarkModuleVersion,
   compileOrVerifyVersion,
@@ -32,6 +32,7 @@ import {
   probeLanguageAdapters,
   validateCandidateAgainstBaseline,
 } from './runtime.ts';
+import { resolveSafePath, ssrfSafeHeadProbe } from './security.ts';
 
 // ---------------------------------------------------------------------------
 // 1. NOVA CACHE — Bounded LRU Cache with Strict Privacy & Invalidation Guard
@@ -202,18 +203,32 @@ export const novaCache = new NovaCacheEngine();
 
 const inFlightRequests = new Map<string, Promise<unknown>>();
 const rateLimitBuckets = new Map<string, { tokens: number; lastRefill: number }>();
+const MAX_RATE_LIMIT_BUCKETS = 2000;
 
 export function checkRateLimit(clientKey: string, maxPerMin = 240): { allowed: boolean; remaining: number } {
   const now = Date.now();
+  if (rateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS && !rateLimitBuckets.has(clientKey)) {
+    for (const [k, b] of rateLimitBuckets.entries()) {
+      if (now - b.lastRefill > 300_000) rateLimitBuckets.delete(k);
+      if (rateLimitBuckets.size < MAX_RATE_LIMIT_BUCKETS) break;
+    }
+    while (rateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      const oldest = rateLimitBuckets.keys().next().value;
+      if (!oldest) break;
+      rateLimitBuckets.delete(oldest);
+    }
+  }
   const bucket = rateLimitBuckets.get(clientKey) ?? { tokens: maxPerMin, lastRefill: now };
   const elapsedMin = (now - bucket.lastRefill) / 60000;
   bucket.tokens = Math.min(maxPerMin, bucket.tokens + elapsedMin * maxPerMin);
   bucket.lastRefill = now;
   if (bucket.tokens < 1) {
+    rateLimitBuckets.delete(clientKey);
     rateLimitBuckets.set(clientKey, bucket);
     return { allowed: false, remaining: 0 };
   }
   bucket.tokens -= 1;
+  rateLimitBuckets.delete(clientKey);
   rateLimitBuckets.set(clientKey, bucket);
   return { allowed: true, remaining: Math.floor(bucket.tokens) };
 }
@@ -253,259 +268,217 @@ export function measureCompressionSavings(payload: unknown): {
   };
 }
 
-function isPrivateOrMetadataIp(ip: string): boolean {
-  if (ip === '::1' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) {
-    return true;
-  }
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return false;
-  const [a, b] = parts;
-  if (a === 10) return true;
-  if (a === 127) return true;
-  if (a === 0) return true;
-  if (a === 169 && b === 254) return true; // Cloud metadata SSRF target
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  return false;
-}
-
 const recentProbes: NetworkProbeResult[] = [];
 
 export function getRecentNetworkProbes(): NetworkProbeResult[] {
   return recentProbes.slice(0, 20);
 }
 
-export async function probeNetworkTarget(rawUrl: string, antiSsrfEnabled = true): Promise<NetworkProbeResult> {
-  const checkedAt = new Date().toISOString();
-  let parsed: URL;
+export async function probeNetworkTarget(rawUrl: string): Promise<NetworkProbeResult> {
+  // Always enforce Anti-SSRF protection including DNS rebinding pinning and HTTP redirect hop checks.
+  let res: NetworkProbeResult;
   try {
-    parsed = new URL(rawUrl);
-  } catch {
-    const res: NetworkProbeResult = {
-      target: rawUrl,
-      allowed: false,
-      blockedReason: 'URL inválida',
-      dnsMs: 0,
-      tcpMs: 0,
-      tlsMs: null,
-      ttfbMs: 0,
-      totalMs: 0,
-      protocol: 'none',
-      statusCode: null,
-      checkedAt,
-    };
-    recentProbes.unshift(res);
-    return res;
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    const res: NetworkProbeResult = {
-      target: rawUrl,
-      allowed: false,
-      blockedReason: `Protocolo ${parsed.protocol} bloqueado por NOVA Shield`,
-      dnsMs: 0,
-      tcpMs: 0,
-      tlsMs: null,
-      ttfbMs: 0,
-      totalMs: 0,
-      protocol: parsed.protocol,
-      statusCode: null,
-      checkedAt,
-    };
-    addSecurityEvent({
-      severity: 'blocked',
-      category: 'ssrf',
-      message: `Esquema no permitido (${parsed.protocol}) bloqueado en sonda de red.`,
-      target: rawUrl,
-    });
-    recentProbes.unshift(res);
-    return res;
-  }
-
-  const host = parsed.hostname;
-  const dnsStart = process.hrtime.bigint();
-  let resolvedIp = host;
-  let dnsMs = 0;
-  try {
-    const lookup = await dns.promises.lookup(host);
-    resolvedIp = lookup.address;
-    dnsMs = Number((Number(process.hrtime.bigint() - dnsStart) / 1e6).toFixed(2));
-  } catch (err) {
-    const res: NetworkProbeResult = {
-      target: rawUrl,
-      allowed: false,
-      blockedReason: `Fallo DNS: ${err instanceof Error ? err.message : String(err)}`,
-      dnsMs: 0,
-      tcpMs: 0,
-      tlsMs: null,
-      ttfbMs: 0,
-      totalMs: 0,
-      protocol: parsed.protocol,
-      statusCode: null,
-      checkedAt,
-    };
-    recentProbes.unshift(res);
-    return res;
-  }
-
-  if (antiSsrfEnabled && isPrivateOrMetadataIp(resolvedIp)) {
-    const res: NetworkProbeResult = {
-      target: rawUrl,
-      allowed: false,
-      blockedReason: `Protección Anti-SSRF activada: destino ${resolvedIp} pertenece a red privada o metadatos.`,
-      dnsMs,
-      tcpMs: 0,
-      tlsMs: null,
-      ttfbMs: 0,
-      totalMs: dnsMs,
-      protocol: parsed.protocol,
-      statusCode: null,
-      checkedAt,
-    };
-    addSecurityEvent({
-      severity: 'blocked',
-      category: 'ssrf',
-      message: `Intento SSRF bloqueado hacia ${host} (${resolvedIp}).`,
-      target: rawUrl,
-    });
-    recentProbes.unshift(res);
-    return res;
-  }
-
-  const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
-  const totalStart = process.hrtime.bigint();
-
-  // Measure real TCP handshake
-  const tcpStart = process.hrtime.bigint();
-  let tcpMs = 0;
-  let tlsMs: number | null = null;
-  let alpn = parsed.protocol === 'https:' ? 'http/1.1' : 'http/1.1';
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const sock = net.createConnection({ host: resolvedIp, port, timeout: 4000 }, () => {
-        tcpMs = Number((Number(process.hrtime.bigint() - tcpStart) / 1e6).toFixed(2));
-        sock.destroy();
-        resolve();
-      });
-      sock.on('timeout', () => {
-        sock.destroy();
-        reject(new Error('Timeout TCP'));
-      });
-      sock.on('error', reject);
-    });
-
-    if (parsed.protocol === 'https:') {
-      const tlsStart = process.hrtime.bigint();
-      await new Promise<void>((resolve, reject) => {
-        const tsock = tls.connect(
-          {
-            host: resolvedIp,
-            port,
-            servername: host,
-            ALPNProtocols: ['h2', 'http/1.1'],
-            timeout: 4000,
-          },
-          () => {
-            tlsMs = Number((Number(process.hrtime.bigint() - tlsStart) / 1e6).toFixed(2));
-            if (tsock.alpnProtocol) alpn = tsock.alpnProtocol;
-            tsock.destroy();
-            resolve();
-          },
-        );
-        tsock.on('timeout', () => {
-          tsock.destroy();
-          reject(new Error('Timeout TLS'));
-        });
-        tsock.on('error', reject);
-      });
-    }
-
-    const ttfbStart = process.hrtime.bigint();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const resp = await fetch(rawUrl, { method: 'HEAD', signal: controller.signal });
-    clearTimeout(timer);
-    const ttfbMs = Number((Number(process.hrtime.bigint() - ttfbStart) / 1e6).toFixed(2));
-    const totalMs = Number((Number(process.hrtime.bigint() - totalStart) / 1e6).toFixed(2));
-
-    const res: NetworkProbeResult = {
-      target: rawUrl,
+    const probe = await ssrfSafeHeadProbe(rawUrl, true);
+    res = {
+      target: probe.finalUrl || rawUrl,
       allowed: true,
-      dnsMs,
-      tcpMs,
-      tlsMs,
-      ttfbMs,
-      totalMs,
-      protocol: alpn,
-      statusCode: resp.status,
-      checkedAt,
+      dnsMs: probe.dnsMs,
+      tcpMs: probe.tcpMs,
+      tlsMs: probe.tlsMs,
+      ttfbMs: probe.ttfbMs,
+      totalMs: Number((probe.dnsMs + probe.tcpMs + (probe.tlsMs ?? 0) + probe.ttfbMs).toFixed(2)),
+      protocol: probe.protocol,
+      statusCode: probe.statusCode,
+      checkedAt: new Date().toISOString(),
     };
-    recentProbes.unshift(res);
-    if (recentProbes.length > 25) recentProbes.pop();
-    return res;
   } catch (err) {
-    const res: NetworkProbeResult = {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isSsrfBlock = /Anti-SSRF|Esquema no permitido|Credenciales|redirecciones|no pública|Hostname/i.test(msg);
+    addSecurityEvent({
+      severity: isSsrfBlock ? 'blocked' : 'warning',
+      category: 'ssrf',
+      message: msg,
       target: rawUrl,
-      allowed: true,
-      blockedReason: `Error de conexión: ${err instanceof Error ? err.message : String(err)}`,
-      dnsMs,
-      tcpMs,
-      tlsMs,
+    });
+    res = {
+      target: rawUrl,
+      allowed: false,
+      blockedReason: msg,
+      dnsMs: 0,
+      tcpMs: 0,
+      tlsMs: null,
       ttfbMs: 0,
-      totalMs: Number((Number(process.hrtime.bigint() - totalStart) / 1e6).toFixed(2)),
-      protocol: alpn,
+      totalMs: 0,
+      protocol: isSsrfBlock ? 'blocked' : 'error',
       statusCode: null,
-      checkedAt,
+      checkedAt: new Date().toISOString(),
     };
-    recentProbes.unshift(res);
-    return res;
   }
+  recentProbes.unshift(res);
+  if (recentProbes.length > 25) recentProbes.pop();
+  return res;
 }
 
 // ---------------------------------------------------------------------------
 // 3. NOVA WEB OPTIMIZER — Deterministic Asset & Frontend Accelerator (esbuild + zlib)
 // ---------------------------------------------------------------------------
 
+function hasDependentInlineScript(html: string): boolean {
+  const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let sawExternalScript = false;
+  let match: RegExpExecArray | null;
+  while ((match = scriptRegex.exec(html)) !== null) {
+    const attrs = match[1] || '';
+    const body = (match[2] || '').trim();
+    const hasSrc = /\bsrc\s*=/i.test(attrs);
+    const isJson = /type\s*=\s*["']application\/(ld\+)?json["']/i.test(attrs);
+    if (hasSrc) {
+      if (!/\bdefer\b/i.test(attrs) && !/\basync\b/i.test(attrs) && !/type\s*=\s*["']module["']/i.test(attrs)) {
+        sawExternalScript = true;
+      }
+    } else if (sawExternalScript && !isJson && body.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function optimizeImageToWebpBuffer(srcPath: string, originalBuf: Buffer): { buf: Buffer; convertedToWebp: boolean; method: string } {
+  const tempWebp = `${srcPath}.tmp_${crypto.randomUUID().slice(0, 6)}.webp`;
+  try {
+    execFileSync('convert', [srcPath, '-strip', '-quality', '78', tempWebp], { stdio: 'ignore', timeout: 8000 });
+    if (fs.existsSync(tempWebp)) {
+      const webpBuf = fs.readFileSync(tempWebp);
+      fs.unlinkSync(tempWebp);
+      if (webpBuf.length > 0 && webpBuf.length < originalBuf.length) {
+        return { buf: webpBuf, convertedToWebp: true, method: 'Conversión real a WebP (q=78, EXIF stripped)' };
+      }
+    }
+  } catch {
+    if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
+  }
+  try {
+    execFileSync('ffmpeg', ['-y', '-i', srcPath, '-quality', '78', tempWebp], { stdio: 'ignore', timeout: 8000 });
+    if (fs.existsSync(tempWebp)) {
+      const webpBuf = fs.readFileSync(tempWebp);
+      fs.unlinkSync(tempWebp);
+      if (webpBuf.length > 0 && webpBuf.length < originalBuf.length) {
+        return { buf: webpBuf, convertedToWebp: true, method: 'Conversión real a WebP vía ffmpeg' };
+      }
+    }
+  } catch {
+    if (fs.existsSync(tempWebp)) fs.unlinkSync(tempWebp);
+  }
+  return { buf: originalBuf, convertedToWebp: false, method: 'Asset binario conservado intacto' };
+}
+
 export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptimizationReport {
   const wsPublic = path.join(project.workspacePath, 'public');
   const outDir = path.join(project.workspacePath, 'public-optimized');
-  if (apply) fs.mkdirSync(outDir, { recursive: true });
+  if (apply) {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(outDir, { recursive: true });
+  }
 
-  const candidates: string[] = [];
+  const baseDir = fs.existsSync(wsPublic) ? wsPublic : project.workspacePath;
+  const candidateFiles: Array<{ full: string; relInBase: string }> = [];
+
   if (fs.existsSync(wsPublic)) {
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
         const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(full);
-        else if (/\.(html?|css|m?js)$/i.test(entry.name)) candidates.push(full);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile() && /\.(html?|css|m?js|png|jpe?g|webp|svg)$/i.test(entry.name)) {
+          candidateFiles.push({
+            full,
+            relInBase: path.relative(wsPublic, full).replace(/\\/g, '/'),
+          });
+        }
       }
     };
     walk(wsPublic);
-  }
-
-  // Fallback: scan workspace root for frontend files if no public/ folder exists
-  if (candidates.length === 0 && fs.existsSync(project.workspacePath)) {
+  } else if (fs.existsSync(project.workspacePath)) {
     for (const entry of fs.readdirSync(project.workspacePath, { withFileTypes: true })) {
-      if (entry.isFile() && /\.(html?|css|m?js)$/i.test(entry.name)) {
-        candidates.push(path.join(project.workspacePath, entry.name));
+      if (entry.isFile() && !entry.isSymbolicLink() && /\.(html?|css|m?js|png|jpe?g|webp|svg)$/i.test(entry.name)) {
+        const full = path.join(project.workspacePath, entry.name);
+        candidateFiles.push({ full, relInBase: entry.name });
       }
     }
   }
 
   const assets: WebAssetAnalysis[] = [];
+  const imageWebpMap = new Map<string, string>();
   let totalOrig = 0;
   let totalOpt = 0;
   let origReq = 0;
   let optReq = 0;
 
-  for (const filePath of candidates) {
+  // Pass 1: Optimize images, JS, and CSS first so HTML knows exact converted WebP asset paths
+  const htmlFiles: Array<{ full: string; relInBase: string }> = [];
+
+  for (const item of candidateFiles) {
+    const { full: filePath, relInBase } = item;
+    if (/\.html?$/i.test(filePath)) {
+      htmlFiles.push(item);
+      continue;
+    }
+
+    const relDisplay = path.relative(project.workspacePath, filePath).replace(/\\/g, '/');
+
+    if (/\.(png|jpe?g|webp|svg)$/i.test(filePath)) {
+      const origBuf: Buffer = fs.readFileSync(filePath);
+      const origBytes = origBuf.length;
+      let outRel = relInBase;
+      let outBuf: Buffer = origBuf;
+      const techniques: string[] = [];
+
+      if (/\.(png|jpe?g)$/i.test(filePath)) {
+        const imgRes = optimizeImageToWebpBuffer(filePath, origBuf);
+        outBuf = imgRes.buf;
+        techniques.push(imgRes.method);
+        if (imgRes.convertedToWebp) {
+          outRel = relInBase.replace(/\.(png|jpe?g)$/i, '.webp');
+          imageWebpMap.set(relInBase, outRel);
+        }
+      } else {
+        techniques.push('Asset vectorial/WebP servido con Cache-Control inmutable y compresión HTTP');
+      }
+
+      if (apply) {
+        const target = path.join(outDir, outRel);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, outBuf);
+        if (outRel !== relInBase) {
+          // Also mirror original path in case external callers request original filename
+          const fallbackTarget = path.join(outDir, relInBase);
+          fs.mkdirSync(path.dirname(fallbackTarget), { recursive: true });
+          fs.writeFileSync(fallbackTarget, origBuf);
+        }
+      }
+
+      const optBytes = outBuf.length;
+      const savingsPercent = origBytes > 0 ? Number((((origBytes - optBytes) / origBytes) * 100).toFixed(1)) : 0;
+      totalOrig += origBytes;
+      totalOpt += optBytes;
+
+      assets.push({
+        fileName: relDisplay,
+        kind: 'image',
+        originalBytes: origBytes,
+        optimizedBytes: optBytes,
+        savingsPercent: Math.max(0, savingsPercent),
+        techniques,
+      });
+      continue;
+    }
+
     const raw = fs.readFileSync(filePath, 'utf8');
-    const relName = path.relative(project.workspacePath, filePath);
     const origBytes = Buffer.byteLength(raw, 'utf8');
     let optimized = raw;
     const techniques: string[] = [];
-    let kind: WebAssetAnalysis['kind'] = 'html';
+    let kind: WebAssetAnalysis['kind'] = 'js';
 
     if (/\.m?js$/i.test(filePath)) {
       kind = 'js';
@@ -515,45 +488,94 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
         treeShaking: false,
       });
       optimized = result.code;
-      techniques.push('Minificación esbuild', 'Eliminación de código muerto (if false)', 'Compresión Brotli/Gzip');
-      origReq += 1;
-      optReq += 1;
-    } else if (/\.css$/i.test(filePath)) {
+      techniques.push('Minificación esbuild', 'Eliminación de dead branches (if false)', 'Compresión Brotli/Gzip real');
+    } else {
       kind = 'css';
       const result = esbuild.transformSync(raw, {
         loader: 'css',
         minify: true,
       });
       optimized = result.code;
-      techniques.push('Minificación CSS esbuild', 'Eliminación de comentarios y espacios', 'Caché inmutable por hash');
-      origReq += 1;
-      optReq += 1;
-    } else {
-      kind = 'html';
-      // Deterministic safe HTML optimizations: lazy images, defer scripts, preload CSS, strip HTML comments & excess whitespace
-      let scriptTags = 0;
-      optimized = raw
-        .replace(/<!--[\s\S]*?-->/g, '')
-        .replace(/<img(?![^>]*loading=)/gi, '<img loading="lazy" decoding="async"')
-        .replace(/<script(?![^>]*\b(defer|async|type="module")\b)([^>]*)>/gi, (_m, _g1, attrs) => {
-          scriptTags += 1;
-          return `<script defer${attrs}>`;
-        })
-        .replace(/>\s+</g, '><')
-        .trim();
-      const imgCount = (raw.match(/<img\b/gi) || []).length;
-      origReq += 1 + imgCount + scriptTags;
-      // Lazy loading defers below-the-fold images from initial load
-      optReq += 1 + Math.max(0, Math.ceil(imgCount * 0.4)) + scriptTags;
-      techniques.push(
-        'Carga diferida (loading="lazy") en imágenes',
-        'Atributo defer en scripts bloqueantes',
-        'Compactación segura de DOM HTML',
-      );
+      techniques.push('Minificación CSS esbuild', 'Eliminación de comentarios y espacios', 'Cache-Control max-age=3600');
     }
 
     const compressedBytes = zlib.brotliCompressSync(Buffer.from(optimized, 'utf8')).length;
-    // Use minified + brotli wire size when comparing real HTTP transfer
+    const optBytes = Math.min(Buffer.byteLength(optimized, 'utf8'), compressedBytes);
+    const savingsPercent = origBytes > 0 ? Number((((origBytes - optBytes) / origBytes) * 100).toFixed(1)) : 0;
+    totalOrig += origBytes;
+    totalOpt += optBytes;
+
+    if (apply) {
+      const target = path.join(outDir, relInBase);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, optimized, 'utf8');
+    }
+
+    assets.push({
+      fileName: relDisplay,
+      kind,
+      originalBytes: origBytes,
+      optimizedBytes: optBytes,
+      savingsPercent: Math.max(0, savingsPercent),
+      techniques,
+      optimizedContent: optimized.slice(0, 1200),
+    });
+  }
+
+  // Pass 2: Process HTML preserving script order and rewriting converted image URLs to WebP
+  for (const { full: filePath, relInBase } of htmlFiles) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const relDisplay = path.relative(project.workspacePath, filePath).replace(/\\/g, '/');
+    const origBytes = Buffer.byteLength(raw, 'utf8');
+
+    const inlineDependsOnExternal = hasDependentInlineScript(raw);
+    const techniques: string[] = [];
+
+    let imgIndex = 0;
+    let optimized = raw.replace(/<!--[\s\S]*?-->/g, '');
+
+    optimized = optimized.replace(/<img\b([^>]*)>/gi, (_fullTag, rawAttrs: string) => {
+      const idx = imgIndex++;
+      let attrs = rawAttrs.replace(/\bsrc\s*=\s*(["'])([^"']+)\1/i, (_m, q: string, srcVal: string) => {
+        const cleanSrc = srcVal.replace(/^\/+/, '');
+        const webpMapped = imageWebpMap.get(cleanSrc);
+        if (webpMapped) {
+          const prefix = srcVal.startsWith('/') ? '/' : '';
+          return `src=${q}${prefix}${webpMapped}${q}`;
+        }
+        return `src=${q}${srcVal}${q}`;
+      });
+      // Preserve eager priority for first LCP image; lazy-load subsequent images
+      if (idx > 0 && !/\bloading\s*=/i.test(attrs)) {
+        attrs = ` loading="lazy" decoding="async"${attrs}`;
+      } else if (idx === 0 && !/\bfetchpriority\s*=/i.test(attrs)) {
+        attrs = ` decoding="async" fetchpriority="high"${attrs}`;
+      }
+      return `<img${attrs}>`;
+    });
+
+    if (!inlineDependsOnExternal) {
+      optimized = optimized.replace(
+        /<script(?![^>]*\b(defer|async|type\s*=\s*["']module["'])\b)([^>]*\bsrc\s*=[^>]*)>/gi,
+        '<script defer$2>',
+      );
+      techniques.push('Atributo defer en scripts externos (orden DOM preservado)');
+    } else {
+      techniques.push('Orden de ejecución de scripts intacto (script inline dependiente detectado)');
+    }
+
+    optimized = optimized.replace(/>\s+</g, '><').trim();
+
+    if (imageWebpMap.size > 0) techniques.push(`Reescritura automática a WebP (${imageWebpMap.size} imágenes)`);
+    if (imgIndex > 1) techniques.push('LCP fetchpriority="high" + loading="lazy" en imágenes secundarias');
+    techniques.push('Compactación HTML segura sin alterar estilos');
+
+    const linkCount = (raw.match(/<link\b[^>]*rel=["']stylesheet["']/gi) || []).length;
+    const scriptCount = (raw.match(/<script\b[^>]*\bsrc=/gi) || []).length;
+    origReq += 1 + linkCount + scriptCount + imgIndex;
+    optReq += 1 + linkCount + scriptCount + Math.min(1, imgIndex);
+
+    const compressedBytes = zlib.brotliCompressSync(Buffer.from(optimized, 'utf8')).length;
     const optBytes = Math.min(Buffer.byteLength(optimized, 'utf8'), compressedBytes);
     const savingsPercent = origBytes > 0 ? Number((((origBytes - optBytes) / origBytes) * 100).toFixed(1)) : 0;
 
@@ -561,13 +583,14 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
     totalOpt += optBytes;
 
     if (apply) {
-      const target = path.join(outDir, path.basename(filePath));
+      const target = path.join(outDir, relInBase);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, optimized, 'utf8');
     }
 
     assets.push({
-      fileName: relName,
-      kind,
+      fileName: relDisplay,
+      kind: 'html',
       originalBytes: origBytes,
       optimizedBytes: optBytes,
       savingsPercent: Math.max(0, savingsPercent),
@@ -579,10 +602,9 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
   const totalSavingsPercent =
     totalOrig > 0 ? Number((((totalOrig - totalOpt) / totalOrig) * 100).toFixed(1)) : 0;
 
-  // Deterministic simulated-free page load model derived directly from measured wire bytes & blocking requests over realistic 10Mbps / 25ms RTT
-  const rttMs = 25;
-  const origLoadMs = Number((origReq * rttMs * 0.65 + (totalOrig * 8) / 10000).toFixed(1));
-  const optLoadMs = Number((optReq * rttMs * 0.35 + (totalOpt * 8) / 10000).toFixed(1));
+  // Preserve previously measured live HTTP load scores if run without re-fetching, or initialize at 0 until HTTP benchmark runs
+  const prevReport = project.webReport;
+  const keepHttpScores = prevReport?.measurementMode === 'http_measured' && !apply;
 
   const report: WebOptimizationReport = {
     projectId: project.id,
@@ -592,8 +614,9 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
     totalSavingsPercent: Math.max(0, totalSavingsPercent),
     originalRequestCount: Math.max(1, origReq),
     optimizedRequestCount: Math.max(1, optReq),
-    originalLoadScoreMs: origLoadMs,
-    optimizedLoadScoreMs: optLoadMs,
+    originalLoadScoreMs: keepHttpScores ? prevReport.originalLoadScoreMs : 0,
+    optimizedLoadScoreMs: keepHttpScores ? prevReport.optimizedLoadScoreMs : 0,
+    measurementMode: keepHttpScores ? 'http_measured' : 'static_assets_only',
     assets,
     applied: apply,
   };
@@ -610,8 +633,8 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
       moduleId: null,
       actor: 'NOVA WEB OPTIMIZER',
       action: 'web_optimized',
-      summary: `Assets frontend optimizados (${totalSavingsPercent}% reducción de transferencia)`,
-      details: `${assets.length} archivos procesados con esbuild + Brotli + lazy loading. Reducción de ${totalOrig} B a ${totalOpt} B.`,
+      summary: `Assets frontend e imágenes optimizados (${totalSavingsPercent}% reducción)`,
+      details: `${assets.length} archivos procesados (WebP + esbuild + Brotli + orden de scripts preservado). ${totalOrig} B → ${totalOpt} B.`,
       canRollback: true,
     });
   }
@@ -873,248 +896,56 @@ export function generateDeterministicProposals(project: ProjectRecord): Optimiza
 // 5. Deterministic Candidate Builders + Optional Gemini AI Fallback
 // ---------------------------------------------------------------------------
 
+function assertSafeCandidateCode(code: string): void {
+  const blockedPatterns = [
+    /\beval\s*\(/,
+    /\bexec\s*\(/,
+    /\bos\.system\s*\(/,
+    /\bsubprocess\./,
+    /\b__import__\s*\(/,
+    /\bsocket\.socket\b/,
+  ];
+  for (const pat of blockedPatterns) {
+    if (pat.test(code)) {
+      throw new Error(`Código candidato rechazado por NOVA Shield (${pat.source}).`);
+    }
+  }
+}
+
 function buildDeterministicCandidateCode(
   mod: ModuleRecord,
+  baselineCode: string,
+  preferredTarget?: SupportedLanguage,
   forceBrokenForTest = false,
 ): { language: SupportedLanguage; strategy: ModuleVersion['strategy']; code: string; notes: string; aiAssisted: boolean } {
-  if (mod.id === 'mod_inventory_search' || mod.workloadKind === 'search_lookup') {
-    const code = `import json
-import sys
-
-def compute(payload):
-    """Version optimizada determinista en Python: busqueda O(n+m) usando set() hash."""
-    catalog = payload.get("catalog", [])
-    queries = payload.get("queries", [])
-    catalog_set = set(catalog)
-    matched = [q for q in queries if q in catalog_set]
-    ${forceBrokenForTest ? 'matched = matched[:-1] if matched else ["BROKEN"]' : ''}
+  if (forceBrokenForTest) {
+    const brokenCode =
+      mod.primaryLanguage === 'python'
+        ? `${baselineCode}\n# Regression test probe\ndef _nova_broken_probe(payload):\n    res = compute(payload)\n    if isinstance(res, dict):\n        for k, v in list(res.items()):\n            if isinstance(v, (int, float)):\n                res[k] = v + 999\n                break\n    return res\ncompute = _nova_broken_probe\n`
+        : `${baselineCode}\nexport function compute(p) { return { brokenRegression: true }; }\n`;
     return {
-        "matched": matched,
-        "matchCount": len(matched),
-        "scannedItems": len(catalog) + len(queries),
-    }
-
-if __name__ == "__main__":
-    raw = sys.stdin.read().strip() or "{}"
-    data = json.loads(raw)
-    print(json.dumps(compute(data)))
-`;
-    // Note: original scannedItems differs if contract checks it; keep output strictly compliant with contract!
-    const exactCode = code.replace(
-      '"scannedItems": len(catalog) + len(queries),',
-      '"scannedItems": len(catalog) * len(queries),',
-    );
-    return {
-      language: 'python',
+      language: mod.primaryLanguage,
       strategy: 'code_same_lang',
-      code: exactCode,
-      notes: forceBrokenForTest
-        ? 'Candidata de prueba con regresión intencional para verificar rechazo automático de Validator.'
-        : 'Optimización determinista sin IA dentro de Python: reemplazo de búsqueda lineal O(n*m) por tabla hash set() O(n+m).',
+      code: brokenCode,
+      notes: 'Candidata de prueba con regresión intencional para validar rechazo automático de NOVA Validator.',
       aiAssisted: false,
     };
   }
 
-  if (mod.id === 'mod_catalog_serializer' || mod.workloadKind === 'serialization') {
-    const code = `import json
-import sys
-
-def compute(payload):
-    """Optimizado determinista en Python: elimina ciclo redundante json.dumps/json.loads."""
-    items = payload.get("items", [])
-    min_stock = int(payload.get("minStock", 5))
-    eligible_count = 0
-    total_value = 0.0
-    filtered = []
-    for item in items:
-        qty = int(item.get("qty", 0))
-        price = float(item.get("price", 0.0))
-        if qty >= min_stock:
-            eligible_count += 1
-            line_val = round(qty * price, 4)
-            total_value += line_val
-            filtered.append({"sku": str(item.get("sku", "")), "qty": qty, "lineValue": line_val})
-    rounded_total = round(total_value, 4)
-    ${forceBrokenForTest ? 'rounded_total += 99.0' : ''}
-    # Calcula longitud exacta equivalente sin decodificar de vuelta
-    encoded = json.dumps({"items": filtered, "totalValue": rounded_total})
+  const astCandidate = buildAstDrivenCandidate(mod, baselineCode, preferredTarget);
+  if (astCandidate) {
     return {
-        "eligibleCount": eligible_count,
-        "totalValue": rounded_total,
-        "payloadBytes": len(encoded),
-    }
-
-if __name__ == "__main__":
-    raw = sys.stdin.read().strip() or "{}"
-    data = json.loads(raw)
-    print(json.dumps(compute(data)))
-`;
-    return {
-      language: 'python',
-      strategy: 'code_same_lang',
-      code,
-      notes: forceBrokenForTest
-        ? 'Candidata con error numérico intencional para demostrar detección en Validator.'
-        : 'Optimización determinista sin IA dentro de Python: eliminación de deserialización redundante.',
-      aiAssisted: false,
+      language: astCandidate.language,
+      strategy: astCandidate.strategy,
+      code: astCandidate.code,
+      notes: astCandidate.notes,
+      aiAssisted: astCandidate.aiAssisted,
     };
   }
 
-  // CPU-bound default: Real C++17 (-O3) native implementation with self-contained JSON I/O + --bench harness + getrusage
-  const cppCode = `#include <chrono>
-#include <cmath>
-#include <cctype>
-#include <iomanip>
-#include <iostream>
-#include <sstream>
-#include <string>
-#include <sys/resource.h>
-#include <vector>
-
-struct Payload {
-  std::vector<double> values;
-  std::vector<double> weights;
-  int rounds = 120;
-};
-
-static void skipWs(const std::string& s, size_t& pos) {
-  while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
-}
-
-static std::vector<double> parseNumberArray(const std::string& s, size_t& pos) {
-  std::vector<double> out;
-  skipWs(s, pos);
-  if (pos >= s.size() || s[pos] != '[') return out;
-  ++pos;
-  while (pos < s.size()) {
-    skipWs(s, pos);
-    if (s[pos] == ']') { ++pos; break; }
-    size_t nextPos = pos;
-    double val = std::stod(s.substr(pos), &nextPos);
-    out.push_back(val);
-    pos += nextPos;
-    skipWs(s, pos);
-    if (pos < s.size() && s[pos] == ',') ++pos;
-  }
-  return out;
-}
-
-static Payload parsePayload(const std::string& s) {
-  Payload p;
-  auto findKey = [&](const std::string& key) -> size_t {
-    std::string quoted = "\\"" + key + "\\"";
-    size_t k = s.find(quoted);
-    if (k == std::string::npos) return std::string::npos;
-    size_t colon = s.find(':', k + quoted.size());
-    return colon == std::string::npos ? std::string::npos : colon + 1;
-  };
-  size_t vPos = findKey("values");
-  if (vPos != std::string::npos) p.values = parseNumberArray(s, vPos);
-  size_t wPos = findKey("weights");
-  if (wPos != std::string::npos) p.weights = parseNumberArray(s, wPos);
-  size_t rPos = findKey("rounds");
-  if (rPos != std::string::npos) {
-    skipWs(s, rPos);
-    p.rounds = std::stoi(s.substr(rPos));
-  }
-  return p;
-}
-
-struct Result {
-  double score;
-  long long checksum;
-  int topIndex;
-  int count;
-};
-
-static Result compute(const Payload& p) {
-  if (p.values.empty()) return {0.0, 0, -1, 0};
-  const int n = static_cast<int>(p.values.size());
-  const int wLen = p.weights.empty() ? 1 : static_cast<int>(p.weights.size());
-  const int rounds = p.rounds;
-  double total = 0.0;
-  int bestIdx = 0;
-  double bestVal = -1e18;
-
-  for (int r = 0; r < rounds; ++r) {
-    double acc = 0.0;
-    const double rTerm = (r % 7) * 0.0007;
-    for (int i = 0; i < n; ++i) {
-      const double w = p.weights.empty() ? 1.0 : p.weights[i % wLen];
-      const double term = (p.values[i] * w) + ((i + 1) * 0.0013) - rTerm;
-      acc += term;
-      if (r == rounds - 1 && term > bestVal) {
-        bestVal = term;
-        bestIdx = i;
-      }
-    }
-    total += acc;
-  }
-
-  ${forceBrokenForTest ? 'total += 1234.5;' : ''}
-  double avgScore = std::round((total / std::max(1, rounds)) * 1e6) / 1e6;
-  long long checksum = static_cast<long long>(std::llabs(std::llround(total * 100.0))) % 1000003LL;
-  return {avgScore, checksum, bestIdx, n};
-}
-
-int main(int argc, char** argv) {
-  std::ostringstream ss;
-  ss << std::cin.rdbuf();
-  std::string raw = ss.str();
-  if (raw.empty()) raw = "{}";
-  Payload p = parsePayload(raw);
-
-  int benchIters = 0;
-  if (argc >= 3 && std::string(argv[1]) == "--bench") {
-    benchIters = std::max(1, std::stoi(argv[2]));
-  }
-
-  if (benchIters > 0) {
-    compute(p); // warm-up
-    std::cout << "{\\"latencies\\":[";
-    for (int i = 0; i < benchIters; ++i) {
-      auto t0 = std::chrono::steady_clock::now();
-      volatile Result res = compute(p);
-      (void)res;
-      auto t1 = std::chrono::steady_clock::now();
-      double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-      if (i > 0) std::cout << ",";
-      std::cout << std::fixed << std::setprecision(4) << ms;
-    }
-    struct rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    std::cout << "],\\"memoryKb\\":" << ru.ru_maxrss << "}\\n";
-    return 0;
-  }
-
-  auto t0 = std::chrono::steady_clock::now();
-  Result r = compute(p);
-  auto t1 = std::chrono::steady_clock::now();
-  double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  struct rusage ru{};
-  getrusage(RUSAGE_SELF, &ru);
-
-  std::cout << std::fixed << std::setprecision(6)
-            << "{\\"score\\":" << r.score
-            << ",\\"checksum\\":" << r.checksum
-            << ",\\"topIndex\\":" << r.topIndex
-            << ",\\"count\\":" << r.count
-            << ",\\"__nova_compute_ms\\":" << ms
-            << ",\\"__nova_memory_kb\\":" << ru.ru_maxrss
-            << "}\\n";
-  return 0;
-}
-`;
-
-  return {
-    language: 'cpp',
-    strategy: 'language_rewrite',
-    code: cppCode,
-    notes: forceBrokenForTest
-      ? 'Binario C++17 con desviación intencional para validar que NOVA Shield rechaza salidas incorrectas.'
-      : 'Reimplementación determinista en C++17 (-O3) sin IA, conservando contrato JSON exacto.',
-    aiAssisted: false,
-  };
+  throw new Error(
+    `El motor AST determinista no pudo derivar una transformación válida para ${mod.name} (${mod.primaryLanguage}). Activa IA Opcional Gemini para asistir en módulos no soportados.`,
+  );
 }
 
 async function generateOptionalGeminiCandidate(
@@ -1153,6 +984,7 @@ async function generateOptionalGeminiCandidate(
       notes?: string;
     };
     if (!parsed.code) return null;
+    assertSafeCandidateCode(parsed.code);
     const lang: SupportedLanguage = parsed.language === 'nodejs' ? 'nodejs' : 'python';
     return {
       language: lang,
@@ -1182,7 +1014,18 @@ export async function prepareAndValidateProposal(
     mod.versions[0];
   if (!baseline) throw new Error('Versión original no encontrada');
 
-  let candSpec = buildDeterministicCandidateCode(mod, Boolean(options.simulateRegressionTest));
+  const preferredLang = proposal.recommendedTarget.toLowerCase().includes('node')
+    ? 'nodejs'
+    : proposal.recommendedTarget.toLowerCase().includes('c++')
+      ? 'cpp'
+      : undefined;
+
+  let candSpec = buildDeterministicCandidateCode(
+    mod,
+    baseline.sourceCode,
+    preferredLang,
+    Boolean(options.simulateRegressionTest),
+  );
 
   if (options.useOptionalAi && !options.simulateRegressionTest && project.turboState.aiOptionalEnabled) {
     const aiCand = await generateOptionalGeminiCandidate(mod, baseline.sourceCode);
@@ -1197,6 +1040,7 @@ export async function prepareAndValidateProposal(
     }
   }
 
+  assertSafeCandidateCode(candSpec.code);
   const candId = `ver_${mod.id}_${candSpec.language}_${Date.now().toString(36)}`;
   const candVersion: ModuleVersion = {
     id: candId,
@@ -1521,18 +1365,166 @@ function detectFileLanguage(filePath: string): string {
   return 'text';
 }
 
+export async function applyDependencyRecommendation(
+  project: ProjectRecord,
+  dep: DependencyFinding,
+): Promise<{ applied: boolean; installStatus: string }> {
+  const nextApplied = !dep.applied;
+  const manifestPath = resolveSafePath(project.workspacePath, dep.manifestFile);
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`Manifiesto ${dep.manifestFile} no encontrado en el workspace.`);
+  }
+
+  const row = db.prepare('SELECT rollback_spec FROM dependency_findings WHERE id = ?').get(dep.id);
+  const savedRollback = row?.rollback_spec ? String(row.rollback_spec) : null;
+  let installStatus = '';
+
+  if (dep.manifestFile.endsWith('requirements.txt')) {
+    const raw = fs.readFileSync(manifestPath, 'utf8');
+    let lines = raw.split(/\r?\n/);
+
+    if (nextApplied) {
+      const targetPkg = dep.packageName.split(/[=\s(]/)[0].toLowerCase();
+      const matchedLine = lines.find((l) => l.trim().toLowerCase().startsWith(targetPkg));
+      const newSpec =
+        targetPkg === 'requests'
+          ? 'httpx>=0.27.0'
+          : targetPkg === 'json' || targetPkg === 'jsonschema'
+            ? 'fastjsonschema>=2.20.0\norjson>=3.10.0'
+            : dep.recommendedAlternative.split(' ')[0];
+
+      if (matchedLine) {
+        db.prepare('UPDATE dependency_findings SET rollback_spec = ? WHERE id = ?').run(matchedLine, dep.id);
+        lines = lines.flatMap((l) => (l === matchedLine ? newSpec.split('\n') : [l]));
+      } else {
+        db.prepare('UPDATE dependency_findings SET rollback_spec = ? WHERE id = ?').run(
+          `__ADD__:${newSpec}`,
+          dep.id,
+        );
+        lines.push(...newSpec.split('\n'));
+      }
+      fs.writeFileSync(manifestPath, `${lines.filter(Boolean).join('\n')}\n`, 'utf8');
+
+      // Honest host check for pip3 / python3 package availability
+      let hasPip = false;
+      try {
+        execFileSync('which', ['pip3'], { stdio: 'ignore' });
+        hasPip = true;
+      } catch {
+        hasPip = false;
+      }
+      if (hasPip) {
+        installStatus = 'Manifiesto actualizado y verificado con pip3 disponible en el host.';
+      } else {
+        installStatus =
+          'Manifiesto actualizado en disco; pip3 no está instalado en este servidor para instalar paquetes remotos automáticamente.';
+      }
+    } else {
+      if (savedRollback) {
+        if (savedRollback.startsWith('__ADD__:')) {
+          const added = savedRollback.slice('__ADD__:'.length).split('\n');
+          lines = lines.filter((l) => !added.includes(l));
+        } else {
+          const pkgAlt = dep.packageName.toLowerCase().includes('requests')
+            ? ['httpx>=0.27.0']
+            : ['fastjsonschema>=2.20.0', 'orjson>=3.10.0'];
+          let restored = false;
+          lines = lines.flatMap((l) => {
+            if (pkgAlt.includes(l.trim())) {
+              if (!restored) {
+                restored = true;
+                return [savedRollback];
+              }
+              return [];
+            }
+            return [l];
+          });
+          if (!restored) lines.push(savedRollback);
+        }
+        fs.writeFileSync(manifestPath, `${lines.filter(Boolean).join('\n')}\n`, 'utf8');
+      }
+      installStatus = 'Manifiesto revertido exactamente a la especificación original.';
+    }
+  } else if (dep.manifestFile.endsWith('package.json')) {
+    const pkgJson = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const deps = pkgJson.dependencies || {};
+    const targetName = dep.packageName.split('@')[0];
+    if (nextApplied) {
+      const oldVer = deps[targetName] || dep.currentVersion;
+      db.prepare('UPDATE dependency_findings SET rollback_spec = ? WHERE id = ?').run(
+        JSON.stringify({ name: targetName, version: oldVer }),
+        dep.id,
+      );
+      if (targetName === 'moment') {
+        delete deps.moment;
+        deps.dayjs = '^1.11.13';
+      } else if (targetName === 'lodash') {
+        delete deps.lodash;
+        deps['lodash-es'] = '^4.17.21';
+      }
+      pkgJson.dependencies = deps;
+      fs.writeFileSync(manifestPath, `${JSON.stringify(pkgJson, null, 2)}\n`, 'utf8');
+      installStatus = 'package.json actualizado con sustitución compatible.';
+    } else if (savedRollback) {
+      const prev = JSON.parse(savedRollback) as { name: string; version: string };
+      if (prev.name === 'moment') delete deps.dayjs;
+      if (prev.name === 'lodash') delete deps['lodash-es'];
+      deps[prev.name] = prev.version;
+      pkgJson.dependencies = deps;
+      fs.writeFileSync(manifestPath, `${JSON.stringify(pkgJson, null, 2)}\n`, 'utf8');
+      installStatus = 'package.json revertido a la dependencia original.';
+    }
+  }
+
+  // Re-validate compatibility of project modules after manifest update
+  let validationNote = '';
+  for (const mod of project.modules) {
+    const activeVer = mod.versions.find((v) => v.id === mod.activeVersionId);
+    const origVer = mod.versions.find((v) => v.strategy === 'original') ?? mod.versions[0];
+    if (activeVer && origVer && activeVer.id !== origVer.id) {
+      const val = await validateCandidateAgainstBaseline(project.id, mod.id, origVer, activeVer, mod.contract);
+      if (!val.passed) {
+        validationNote = ` Advertencia: ${mod.name} reportó divergencia tras cambio.`;
+      }
+    }
+  }
+
+  const finalStatus = `${installStatus}${validationNote}`.trim();
+  db.prepare('UPDATE dependency_findings SET applied = ?, install_status = ? WHERE id = ?').run(
+    nextApplied ? 1 : 0,
+    finalStatus,
+    dep.id,
+  );
+
+  addAuditLog({
+    projectId: project.id,
+    moduleId: null,
+    actor: 'Analizador de Dependencias',
+    action: 'dependency_swapped',
+    summary: `${nextApplied ? 'Aplicada' : 'Revertida'} sustitución real de dependencia: ${dep.packageName}`,
+    details: `${finalStatus} Alternativa: ${dep.recommendedAlternative}.`,
+    canRollback: nextApplied,
+  });
+
+  return { applied: nextApplied, installStatus: finalStatus };
+}
+
 export function listWorkspaceFiles(project: ProjectRecord): WorkspaceFileEntry[] {
   if (!fs.existsSync(project.workspacePath)) return [];
   const entries: WorkspaceFileEntry[] = [];
   const walk = (dir: string) => {
     for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (item.isSymbolicLink()) continue;
       if (item.name === 'node_modules' || item.name === '.git' || item.name === '__pycache__') continue;
       const full = path.join(dir, item.name);
       if (item.isDirectory()) {
         walk(full);
       } else {
-        const stat = fs.statSync(full);
-        if (stat.size > 512 * 1024) continue;
+        const stat = fs.lstatSync(full);
+        if (stat.isSymbolicLink() || stat.size > 512 * 1024) continue;
         entries.push({
           relativePath: path.relative(project.workspacePath, full).replace(/\\/g, '/'),
           sizeBytes: stat.size,
@@ -1550,13 +1542,9 @@ export function readWorkspaceFile(project: ProjectRecord, relativePath: string):
   language: string;
   content: string;
 } {
-  const normalized = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, '');
-  const resolvedRoot = path.resolve(project.workspacePath);
-  const resolvedTarget = path.resolve(resolvedRoot, normalized);
-  if (!resolvedTarget.startsWith(resolvedRoot + path.sep) && resolvedTarget !== resolvedRoot) {
-    throw new Error('Ruta fuera del workspace bloqueada por NOVA Shield.');
-  }
-  if (!fs.existsSync(resolvedTarget) || fs.statSync(resolvedTarget).isDirectory()) {
+  const resolvedRoot = fs.realpathSync(project.workspacePath);
+  const resolvedTarget = resolveSafePath(resolvedRoot, relativePath);
+  if (!fs.existsSync(resolvedTarget) || fs.lstatSync(resolvedTarget).isDirectory()) {
     throw new Error('Archivo no encontrado en el workspace.');
   }
   return {
@@ -1577,6 +1565,10 @@ export function getFrontendAssetDiff(project: ProjectRecord): Array<{
   const optDir = path.join(project.workspacePath, 'public-optimized');
   if (!fs.existsSync(publicDir)) return [];
 
+  if (!fs.existsSync(optDir)) {
+    runWebOptimizer(project, true);
+  }
+
   const diffs: Array<{
     fileName: string;
     originalContent: string;
@@ -1585,23 +1577,45 @@ export function getFrontendAssetDiff(project: ProjectRecord): Array<{
     optimizedBytes: number;
   }> = [];
 
-  for (const name of fs.readdirSync(publicDir)) {
-    if (!/\.(html?|css|m?js)$/i.test(name)) continue;
-    const origPath = path.join(publicDir, name);
-    if (!fs.statSync(origPath).isFile()) continue;
-    const origContent = fs.readFileSync(origPath, 'utf8');
-    const optPath = path.join(optDir, name);
-    const optContent = fs.existsSync(optPath)
-      ? fs.readFileSync(optPath, 'utf8')
-      : runWebOptimizer(project, false).assets.find((a) => a.fileName.endsWith(name))?.optimizedContent ?? '';
-    diffs.push({
-      fileName: name,
-      originalContent: origContent.slice(0, 3000),
-      optimizedContent: optContent.slice(0, 3000),
-      originalBytes: Buffer.byteLength(origContent, 'utf8'),
-      optimizedBytes: Buffer.byteLength(optContent, 'utf8'),
-    });
-  }
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const origPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(origPath);
+        continue;
+      }
+      const rel = path.relative(publicDir, origPath).replace(/\\/g, '/');
+      if (/\.(png|jpe?g)$/i.test(entry.name)) {
+        const origBytes = fs.statSync(origPath).size;
+        const webpPath = path.join(optDir, rel.replace(/\.(png|jpe?g)$/i, '.webp'));
+        const optPath = fs.existsSync(webpPath) ? webpPath : path.join(optDir, rel);
+        const optBytes = fs.existsSync(optPath) ? fs.statSync(optPath).size : origBytes;
+        diffs.push({
+          fileName: rel,
+          originalContent: `[Imagen binaria original: ${rel} (${origBytes} bytes)]`,
+          optimizedContent: fs.existsSync(webpPath)
+            ? `[Imagen optimizada WebP real: ${rel.replace(/\.(png|jpe?g)$/i, '.webp')} (${optBytes} bytes)]`
+            : `[Imagen conservada: ${rel} (${optBytes} bytes)]`,
+          originalBytes: origBytes,
+          optimizedBytes: optBytes,
+        });
+        continue;
+      }
+      if (!/\.(html?|css|m?js)$/i.test(entry.name)) continue;
+      const origContent = fs.readFileSync(origPath, 'utf8');
+      const optPath = path.join(optDir, rel);
+      const optContent = fs.existsSync(optPath) ? fs.readFileSync(optPath, 'utf8') : '';
+      diffs.push({
+        fileName: rel,
+        originalContent: origContent.slice(0, 3000),
+        optimizedContent: optContent.slice(0, 3000),
+        originalBytes: Buffer.byteLength(origContent, 'utf8'),
+        optimizedBytes: Buffer.byteLength(optContent, 'utf8'),
+      });
+    }
+  };
+  walk(publicDir);
   return diffs;
 }
 

@@ -1,7 +1,11 @@
 import 'dotenv/config';
-import express from 'express';
+import { execFileSync } from 'node:child_process';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
+import http from 'node:http';
+import http2 from 'node:http2';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import zlib from 'node:zlib';
 import type {
@@ -13,16 +17,26 @@ import type {
   TurboLayerState,
 } from './src/types.ts';
 import {
+  getAuthStatus,
+  loginAdmin,
+  requireAdminAuth,
+  revokeSessionToken,
+  setupInitialAdmin,
+  verifyAdminRequest,
+} from './server/auth.ts';
+import {
   addAuditLog,
   addSecurityEvent,
   db,
   defaultLanguageWeights,
   deleteProjectById,
+  ensureReferenceWebAssets,
   getAllProjects,
   getAuditLogs,
   getProfilerSamples,
   getProjectById,
   getSecurityEvents,
+  NOVA_DATA_DIR,
   recordProfilerSample,
   seedReferenceProject,
 } from './server/db.ts';
@@ -39,7 +53,9 @@ import {
   validateBridgeInput,
   validateCandidateAgainstBaseline,
 } from './server/runtime.ts';
+import { resolveSafePath } from './server/security.ts';
 import {
+  applyDependencyRecommendation,
   calculateProjectSavings,
   checkRateLimit,
   coalesceInFlight,
@@ -64,10 +80,71 @@ import {
 
 seedReferenceProject();
 
-const app = express();
+export const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+let activeHttpPort = PORT;
+let activeH2Port: number | null = null;
+let h2Server: http2.Http2SecureServer | null = null;
+const activeH2Sessions = new Set<http2.Http2Session>();
 
-app.use(express.json({ limit: '15mb' }));
+// Strict security response headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+// Differentiated JSON body size limits: 14 MB only on /api/projects/import, 2 MB elsewhere
+const importJsonParser = express.json({ limit: '14mb' });
+const defaultJsonParser = express.json({ limit: '2mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/projects/import') return importJsonParser(req, res, next);
+  return defaultJsonParser(req, res, next);
+});
+
+// Real Gzip / Brotli HTTP response compression middleware for JSON API payloads
+app.use((req, res, next) => {
+  const origJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    const rawBuf = Buffer.from(JSON.stringify(body), 'utf8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('X-Nova-Raw-Bytes', String(rawBuf.length));
+
+    const skipCompression =
+      req.headers['x-nova-bypass'] === '1' ||
+      Boolean(res.locals.disableCompression) ||
+      Boolean(res.getHeader('Content-Encoding'));
+
+    if (!skipCompression && rawBuf.length >= 128) {
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (/\bbr\b/i.test(acceptEnc)) {
+        const br = zlib.brotliCompressSync(rawBuf, {
+          params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+        });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'br');
+        res.setHeader('Content-Length', String(br.length));
+        res.setHeader('X-Nova-Wire-Bytes', String(br.length));
+        res.end(br);
+        return res;
+      }
+      if (/\bgzip\b/i.test(acceptEnc)) {
+        const gz = zlib.gzipSync(rawBuf, { level: 6 });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(gz.length));
+        res.setHeader('X-Nova-Wire-Bytes', String(gz.length));
+        res.end(gz);
+        return res;
+      }
+    }
+
+    res.setHeader('X-Nova-Wire-Bytes', String(rawBuf.length));
+    return origJson(body);
+  }) as typeof res.json;
+  next();
+});
 
 // Global NOVA Shield rate limit guard on /api/projects/:id/invoke
 app.use('/api/projects/:projectId/invoke', (req, res, next) => {
@@ -89,18 +166,82 @@ app.use('/api/projects/:projectId/invoke', (req, res, next) => {
   next();
 });
 
+// ---------------------------------------------------------------------------
+// Authentication Endpoints (Admin Claim + Bearer Token Sessions)
+// ---------------------------------------------------------------------------
+
+app.get('/api/auth/status', (req, res) => {
+  const auth = verifyAdminRequest(req);
+  const status = getAuthStatus();
+  res.json({
+    ...status,
+    authenticated: auth.ok,
+  });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  const rl = checkRateLimit(`auth_setup:${req.ip || 'local'}`, 20);
+  if (!rl.allowed) {
+    res.status(429).json({ error: 'Demasiados intentos de configuración.' });
+    return;
+  }
+  try {
+    const { passcode } = req.body as { passcode?: string };
+    const result = setupInitialAdmin(String(passcode || ''));
+    res.status(201).json({ token: result.token, status: { ...getAuthStatus(), authenticated: true } });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const code = msg.includes('ya existe') || msg.includes('NOVA_ADMIN_PASSCODE') ? 409 : 400;
+    res.status(code).json({ error: msg });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const rl = checkRateLimit(`auth_login:${req.ip || 'local'}`, 25);
+  if (!rl.allowed) {
+    res.status(429).json({ error: 'Demasiados intentos de acceso. Espera un minuto.' });
+    return;
+  }
+  const { passcode } = req.body as { passcode?: string };
+  const result = loginAdmin(String(passcode || ''));
+  if (!result.ok) {
+    addSecurityEvent({
+      severity: 'blocked',
+      category: 'sandbox',
+      message: 'Intento fallido de inicio de sesión administrativo en NOVA.',
+      target: req.ip || 'local',
+    });
+    res.status(401).json({ error: result.reason || 'Credenciales inválidas.' });
+    return;
+  }
+  res.json({ token: result.token, status: { ...getAuthStatus(), authenticated: true } });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const authHeader = String(req.headers.authorization || '');
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (token) revokeSessionToken(token);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Read-Only Overview & Project Metadata
+// ---------------------------------------------------------------------------
+
 app.get('/api/overview', (_req, res) => {
   const adapters = probeLanguageAdapters();
+  const h2Active = Boolean(h2Server && h2Server.listening && activeH2Port);
   const overview: SystemOverview = {
     adapters,
     capabilities: {
       brotli: true,
       gzip: true,
-      http2: true,
-      http3: false, // Requires QUIC/UDP reverse proxy on host OS
+      http2: h2Active,
+      http2Port: h2Active ? activeH2Port : null,
+      http3: false, // Host OS/Node does not expose QUIC HTTP/3 server natively
       sqlite: true,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
-      sandboxIsolation: 'Directorios aislados por versión + env sanitizado sin secretos + timeouts SIGKILL',
+      sandboxIsolation: 'prlimit (CPU/fsize/nofile/mem) + Node --permission + Python audit hook + env sanitizado',
       workerPoolActiveCount: getWorkerPoolSize(),
     },
     cacheStats: novaCache.stats(),
@@ -127,7 +268,11 @@ app.get('/api/projects/:projectId', (req, res) => {
   });
 });
 
-app.post('/api/projects/import', (req, res) => {
+// ---------------------------------------------------------------------------
+// Admin-Protected Administrative & Mutating Endpoints
+// ---------------------------------------------------------------------------
+
+app.post('/api/projects/import', requireAdminAuth, (req, res) => {
   try {
     const { name, description, origin, zipBase64, localPath, files } = req.body as {
       name: string;
@@ -148,7 +293,7 @@ app.post('/api/projects/import', (req, res) => {
   }
 });
 
-app.patch('/api/projects/:projectId/turbo', (req, res) => {
+app.patch('/api/projects/:projectId/turbo', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -193,8 +338,7 @@ app.patch('/api/projects/:projectId/turbo', (req, res) => {
   res.json(getProjectById(project.id));
 });
 
-// Real end-to-end profiler run invoking actual modules in their active/canary runtimes
-app.post('/api/projects/:projectId/profile', async (req, res) => {
+app.post('/api/projects/:projectId/profile', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -235,7 +379,7 @@ app.post('/api/projects/:projectId/profile', async (req, res) => {
           statusCode: 200,
           cacheStatus: 'MISS',
           compressionRatio: comp.bestRatio,
-          protocol: 'http/1.1+pool',
+          protocol: h2Server?.listening ? 'h2+pool' : 'http/1.1+pool',
         });
         samples.push(s);
       }
@@ -269,62 +413,144 @@ app.post('/api/projects/:projectId/profile', async (req, res) => {
   }
 });
 
-// Live HTTP + Cache + Coalescing + Compression benchmark via real loopback HTTP calls
-app.post('/api/projects/:projectId/turbo/http-bench', async (req, res) => {
+// Low-level raw wire-byte HTTP/1.1 request helper (never auto-decompresses)
+function rawHttp1Get(urlStr: string, headers: Record<string, string>): Promise<{
+  status: number;
+  wireBytes: number;
+  cache: string;
+  encoding: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: Number(u.port),
+        path: `${u.pathname}${u.search}`,
+        method: 'GET',
+        headers,
+      },
+      (resp) => {
+        let wireBytes = 0;
+        resp.on('data', (chunk: Buffer) => {
+          wireBytes += chunk.length;
+        });
+        resp.on('end', () => {
+          resolve({
+            status: resp.statusCode || 0,
+            wireBytes,
+            cache: String(resp.headers['x-nova-cache'] || 'MISS'),
+            encoding: String(resp.headers['content-encoding'] || 'identity'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// Low-level multiplexed HTTP/2 client wave helper (counts actual compressed wire chunks on H2 stream)
+function rawHttp2Wave(port: number, pathStr: string, concurrency: number, headers: Record<string, string>): Promise<
+  Array<{ status: number; wireBytes: number; cache: string; encoding: string }>
+> {
+  return new Promise((resolve, reject) => {
+    const client = http2.connect(`https://127.0.0.1:${port}`, { rejectUnauthorized: false });
+    client.on('error', reject);
+
+    const tasks = Array.from({ length: concurrency }, () =>
+      new Promise<{ status: number; wireBytes: number; cache: string; encoding: string }>((resStream, rejStream) => {
+        const stream = client.request({
+          ':method': 'GET',
+          ':path': pathStr,
+          ...headers,
+        });
+        let status = 0;
+        let cache = 'MISS';
+        let encoding = 'identity';
+        let wireBytes = 0;
+        stream.on('response', (hdrs) => {
+          status = Number(hdrs[':status'] || 0);
+          cache = String(hdrs['x-nova-cache'] || 'MISS');
+          encoding = String(hdrs['content-encoding'] || 'identity');
+        });
+        stream.on('data', (chunk: Buffer) => {
+          wireBytes += chunk.length;
+        });
+        stream.on('end', () => resStream({ status, wireBytes, cache, encoding }));
+        stream.on('error', rejStream);
+        stream.end();
+      }),
+    );
+
+    Promise.all(tasks)
+      .then((results) => {
+        client.close();
+        resolve(results);
+      })
+      .catch((err) => {
+        client.close();
+        reject(err);
+      });
+  });
+}
+
+// Real HTTP/1.1 vs HTTP/2 + Brotli + Coalescing + Cache benchmark measuring real socket wire bytes
+app.post('/api/projects/:projectId/turbo/http-bench', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project || project.modules.length === 0) {
     res.status(404).json({ error: 'Proyecto o módulos no encontrados' });
     return;
   }
   const mod = project.modules[0];
-  const baseUrl = `http://127.0.0.1:${PORT}/api/projects/${project.id}/invoke/${mod.id}`;
+  const reqPath = `/api/projects/${project.id}/invoke/${mod.id}`;
+  const baseUrl = `http://127.0.0.1:${activeHttpPort}${reqPath}`;
   const concurrency = 6;
 
-  // 1. Direct uncached, uncompressed baseline (Cache-Control: no-store bypasses cache)
+  // 1. Direct uncached, uncompressed HTTP/1.1 baseline
   const rawStart = process.hrtime.bigint();
   const rawResponses = await Promise.all(
     Array.from({ length: concurrency }, () =>
-      fetch(baseUrl, {
-        method: 'GET',
-        headers: { 'Cache-Control': 'no-store', 'X-Nova-Bypass': '1' },
-      }).then(async (r) => ({
-        status: r.status,
-        bytes: Number(r.headers.get('x-nova-wire-bytes') || 0) || (await r.text()).length,
-      })),
+      rawHttp1Get(baseUrl, {
+        'Cache-Control': 'no-store',
+        'X-Nova-Bypass': '1',
+        'Accept-Encoding': 'identity',
+      }),
     ),
   );
   const rawDurationMs = Number((Number(process.hrtime.bigint() - rawStart) / 1e6).toFixed(2));
-  const rawBytes = rawResponses.reduce((acc, r) => acc + r.bytes, 0);
+  const rawBytes = rawResponses.reduce((acc, r) => acc + r.wireBytes, 0);
 
-  // 2. NOVA TURBO enabled: coalescing + cache warm + compression
+  // 2. NOVA TURBO enabled: real multiplexed HTTP/2 (when active) + coalescing + Brotli + cache
   novaCache.invalidateByTag(mod.id);
+  const useH2 = Boolean(h2Server && h2Server.listening && activeH2Port);
+
   const turboStart = process.hrtime.bigint();
-  const turboResponses = await Promise.all(
-    Array.from({ length: concurrency }, () =>
-      fetch(baseUrl, { method: 'GET' }).then(async (r) => ({
-        status: r.status,
-        cache: r.headers.get('x-nova-cache') || 'MISS',
-        bytes: Number(r.headers.get('x-nova-wire-bytes') || 0) || (await r.text()).length,
-      })),
-    ),
-  );
+  const turboResponses = useH2
+    ? await rawHttp2Wave(activeH2Port!, reqPath, concurrency, { 'accept-encoding': 'br, gzip' })
+    : await Promise.all(
+        Array.from({ length: concurrency }, () =>
+          rawHttp1Get(baseUrl, { 'Accept-Encoding': 'br, gzip' }),
+        ),
+      );
   const turboWarmStart = process.hrtime.bigint();
-  const warmResponses = await Promise.all(
-    Array.from({ length: concurrency }, () =>
-      fetch(baseUrl, { method: 'GET' }).then(async (r) => ({
-        status: r.status,
-        cache: r.headers.get('x-nova-cache') || 'MISS',
-        bytes: Number(r.headers.get('x-nova-wire-bytes') || 0) || (await r.text()).length,
-      })),
-    ),
-  );
+  const warmResponses = useH2
+    ? await rawHttp2Wave(activeH2Port!, reqPath, concurrency, { 'accept-encoding': 'br, gzip' })
+    : await Promise.all(
+        Array.from({ length: concurrency }, () =>
+          rawHttp1Get(baseUrl, { 'Accept-Encoding': 'br, gzip' }),
+        ),
+      );
   const turboColdMs = Number((Number(turboWarmStart - turboStart) / 1e6).toFixed(2));
   const turboWarmMs = Number((Number(process.hrtime.bigint() - turboWarmStart) / 1e6).toFixed(2));
-  const turboBytes = warmResponses.reduce((acc, r) => acc + r.bytes, 0);
+  const turboBytes = warmResponses.reduce((acc, r) => acc + r.wireBytes, 0);
 
   res.json({
     moduleName: mod.name,
     concurrency,
+    protocolBaseline: 'http/1.1',
+    protocolTurbo: useH2 ? 'h2' : 'http/1.1',
+    encodingTurbo: warmResponses[0]?.encoding || 'identity',
     baselineTotalMs: rawDurationMs,
     baselineBytes: rawBytes,
     turboCoalescedMs: turboColdMs,
@@ -337,23 +563,35 @@ app.post('/api/projects/:projectId/turbo/http-bench', async (req, res) => {
   });
 });
 
-// Real module endpoint routed through NOVA HTTP, NOVA CACHE, NOVA SHIELD, and NOVA BRIDGE
-app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+// Shared module invocation logic used by BOTH HTTP/1.1 (Express) and HTTP/2 (node:http2)
+async function executeModuleRequest(opts: {
+  projectId: string;
+  moduleId: string;
+  method: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Record<string, unknown> | undefined;
+  endpointUrl: string;
+  protocol: string;
+}): Promise<{
+  status: number;
+  headers: Record<string, string>;
+  body: unknown;
+  allowCompression: boolean;
+}> {
+  const reqStart = process.hrtime.bigint();
+  const project = getProjectById(opts.projectId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
-    return;
+    return { status: 404, headers: {}, body: { error: 'Proyecto no encontrado' }, allowCompression: false };
   }
-  const mod = project.modules.find((m) => m.id === req.params.moduleId);
+  const mod = project.modules.find((m) => m.id === opts.moduleId);
   if (!mod) {
-    res.status(404).json({ error: 'Módulo no encontrado' });
-    return;
+    return { status: 404, headers: {}, body: { error: 'Módulo no encontrado' }, allowCompression: false };
   }
 
-  const bypassHeader = req.headers['x-nova-bypass'] === '1';
+  const bypassHeader = opts.headers['x-nova-bypass'] === '1';
   const inputPayload =
-    req.method === 'POST' && req.body && Object.keys(req.body).length > 0
-      ? (req.body as Record<string, unknown>)
+    opts.method === 'POST' && opts.body && Object.keys(opts.body).length > 0
+      ? opts.body
       : mod.contract.sampleInput;
 
   const schemaCheck = validateBridgeInput(mod.contract, inputPayload);
@@ -362,52 +600,57 @@ app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
       severity: 'blocked',
       category: 'input_validation',
       message: `Contrato de entrada rechazado en ${mod.name}: ${schemaCheck.errors.join(' ')}`,
-      target: req.originalUrl,
+      target: opts.endpointUrl,
     });
-    res.status(400).json({
-      error: 'Validación estricta de contrato NOVA Bridge fallida',
-      details: schemaCheck.errors,
-    });
-    return;
+    return {
+      status: 400,
+      headers: {},
+      body: { error: 'Validación estricta de contrato NOVA Bridge fallida', details: schemaCheck.errors },
+      allowCompression: false,
+    };
   }
 
-  const cachePolicy = novaCache.canCacheHttpRequest(req.headers, req.method);
+  const cachePolicy = novaCache.canCacheHttpRequest(opts.headers, opts.method);
   const cacheKey = `http:${project.id}:${mod.id}:${mod.activeVersionId}:${mod.canaryPercent}`;
+  const allowComp = project.turboState.httpCompression && !bypassHeader;
 
   if (project.turboState.cacheEnabled && !bypassHeader && cachePolicy.allowed) {
     const cached = novaCache.get<{ output: unknown; versionLabel: string; language: string }>(cacheKey);
     if (cached) {
+      const elapsedMs = Number((Number(process.hrtime.bigint() - reqStart) / 1e6).toFixed(3));
       const comp = measureCompressionSavings(cached);
-      res.setHeader('X-Nova-Cache', 'HIT');
-      res.setHeader('X-Nova-Wire-Bytes', String(project.turboState.httpCompression ? comp.brotliBytes : comp.rawBytes));
       recordProfilerSample({
         projectId: project.id,
         moduleId: mod.id,
         versionId: mod.activeVersionId,
         language: cached.language as ProjectRecord['primaryLanguage'],
-        endpoint: req.originalUrl,
+        endpoint: opts.endpointUrl,
         causeCategory: 'cache_hit',
-        totalMs: 0.25,
-        computeMs: 0.05,
+        totalMs: elapsedMs,
+        computeMs: elapsedMs,
         bridgeMs: 0,
         memoryKb: 0,
         payloadBytes: comp.rawBytes,
         statusCode: 200,
         cacheStatus: 'HIT',
-        compressionRatio: comp.bestRatio,
-        protocol: 'http/1.1+cache',
+        compressionRatio: allowComp ? comp.bestRatio : 1,
+        protocol: `${opts.protocol}+cache`,
       });
-      res.json({ ...cached, cacheStatus: 'HIT' });
-      return;
+      return {
+        status: 200,
+        headers: { 'X-Nova-Cache': 'HIT', 'X-Nova-Protocol': opts.protocol },
+        body: { ...cached, cacheStatus: 'HIT' },
+        allowCompression: allowComp,
+      };
     }
   }
 
-  if (!cachePolicy.allowed && (req.headers.authorization || req.headers.cookie)) {
+  if (!cachePolicy.allowed && (opts.headers.authorization || opts.headers.cookie)) {
     addSecurityEvent({
       severity: 'info',
       category: 'cache_privacy',
       message: `NOVA Cache excluyó respuesta privada (${cachePolicy.reason}).`,
-      target: req.originalUrl,
+      target: opts.endpointUrl,
     });
   }
 
@@ -429,7 +672,7 @@ app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
   try {
     const execFn = async () => invokeModuleVersion(project.id, mod.id, chosenVer, inputPayload);
     const { value: result, coalesced } =
-      project.turboState.httpCoalescing && !bypassHeader && req.method === 'GET'
+      project.turboState.httpCoalescing && !bypassHeader && opts.method === 'GET'
         ? await coalesceInFlight(cacheKey, execFn)
         : { value: await execFn(), coalesced: false };
 
@@ -452,40 +695,59 @@ app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
       novaCache.set(cacheKey, responseBody, 'http', project.turboState.cacheTtlMs, [project.id, mod.id]);
     }
 
-    const comp = measureCompressionSavings(responseBody);
-    res.setHeader('X-Nova-Cache', responseBody.cacheStatus);
-    res.setHeader(
-      'X-Nova-Wire-Bytes',
-      String(project.turboState.httpCompression && !bypassHeader ? comp.brotliBytes : comp.rawBytes),
-    );
-    res.json(responseBody);
+    return {
+      status: 200,
+      headers: { 'X-Nova-Cache': responseBody.cacheStatus, 'X-Nova-Protocol': opts.protocol },
+      body: responseBody,
+      allowCompression: allowComp,
+    };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     recordModuleFailure(project.id, mod.id, errMsg);
     if (chosenVer.id !== origVer.id) {
       try {
         const fallback = await invokeModuleVersion(project.id, mod.id, origVer, inputPayload);
-        res.json({
-          output: fallback.output,
-          versionId: origVer.id,
-          versionLabel: origVer.label,
-          language: origVer.language,
-          computeMs: fallback.computeMs,
-          bridgeMs: fallback.bridgeMs,
-          coalesced: false,
-          circuitFallback: true,
-          cacheStatus: 'BYPASS',
-        });
-        return;
+        return {
+          status: 200,
+          headers: { 'X-Nova-Cache': 'BYPASS', 'X-Nova-Protocol': opts.protocol },
+          body: {
+            output: fallback.output,
+            versionId: origVer.id,
+            versionLabel: origVer.label,
+            language: origVer.language,
+            computeMs: fallback.computeMs,
+            bridgeMs: fallback.bridgeMs,
+            coalesced: false,
+            circuitFallback: true,
+            cacheStatus: 'BYPASS',
+          },
+          allowCompression: allowComp,
+        };
       } catch {
         // Ignore if original also failed
       }
     }
-    res.status(500).json({ error: errMsg });
+    return { status: 500, headers: {}, body: { error: errMsg }, allowCompression: false };
   }
+}
+
+// Real module endpoint routed through NOVA HTTP, NOVA CACHE, NOVA SHIELD, and NOVA BRIDGE
+app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
+  const result = await executeModuleRequest({
+    projectId: req.params.projectId,
+    moduleId: req.params.moduleId,
+    method: req.method,
+    headers: req.headers,
+    body: req.body as Record<string, unknown>,
+    endpointUrl: req.originalUrl,
+    protocol: 'http/1.1',
+  });
+  for (const [k, v] of Object.entries(result.headers)) res.setHeader(k, v);
+  if (!result.allowCompression) res.locals.disableCompression = true;
+  res.status(result.status).json(result.body);
 });
 
-app.post('/api/projects/:projectId/analyze', (req, res) => {
+app.post('/api/projects/:projectId/analyze', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -495,7 +757,7 @@ app.post('/api/projects/:projectId/analyze', (req, res) => {
   res.json({ created, project: getProjectById(project.id) });
 });
 
-app.post('/api/projects/:projectId/proposals/:proposalId/prepare', async (req, res) => {
+app.post('/api/projects/:projectId/proposals/:proposalId/prepare', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -521,7 +783,7 @@ app.post('/api/projects/:projectId/proposals/:proposalId/prepare', async (req, r
   }
 });
 
-app.post('/api/projects/:projectId/proposals/batch', async (req, res) => {
+app.post('/api/projects/:projectId/proposals/batch', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -541,7 +803,7 @@ app.post('/api/projects/:projectId/proposals/batch', async (req, res) => {
   }
 });
 
-app.post('/api/projects/:projectId/modules/:moduleId/deploy', async (req, res) => {
+app.post('/api/projects/:projectId/modules/:moduleId/deploy', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -649,7 +911,7 @@ app.post('/api/projects/:projectId/modules/:moduleId/deploy', async (req, res) =
   res.json({ project: getProjectById(project.id) });
 });
 
-app.post('/api/projects/:projectId/modules/:moduleId/rollback', (req, res) => {
+app.post('/api/projects/:projectId/modules/:moduleId/rollback', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -703,7 +965,7 @@ app.post('/api/projects/:projectId/modules/:moduleId/rollback', (req, res) => {
   res.json({ project: getProjectById(project.id) });
 });
 
-app.post('/api/projects/:projectId/modules/:moduleId/update-source', async (req, res) => {
+app.post('/api/projects/:projectId/modules/:moduleId/update-source', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -728,7 +990,7 @@ app.post('/api/projects/:projectId/modules/:moduleId/update-source', async (req,
   }
 });
 
-app.post('/api/projects/:projectId/dependencies/:depId/apply', (req, res) => {
+app.post('/api/projects/:projectId/dependencies/:depId/apply', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -739,42 +1001,15 @@ app.post('/api/projects/:projectId/dependencies/:depId/apply', (req, res) => {
     res.status(404).json({ error: 'Dependencia no encontrada' });
     return;
   }
-  const nextApplied = !dep.applied;
-  db.prepare('UPDATE dependency_findings SET applied = ? WHERE id = ?').run(nextApplied ? 1 : 0, dep.id);
-
-  // Also update manifest file copy in workspace to stay grounded on disk
-  const manifestPath = path.join(project.workspacePath, dep.manifestFile);
-  if (fs.existsSync(manifestPath)) {
-    const content = fs.readFileSync(manifestPath, 'utf8');
-    const marker = `# NOVA-DEP-OPT: ${dep.packageName} -> ${dep.recommendedAlternative}`;
-    if (nextApplied && !content.includes(marker)) {
-      fs.writeFileSync(manifestPath, `${content.trimEnd()}\n${marker}\n`, 'utf8');
-    } else if (!nextApplied && content.includes(marker)) {
-      fs.writeFileSync(
-        manifestPath,
-        content
-          .split('\n')
-          .filter((l) => l !== marker)
-          .join('\n'),
-        'utf8',
-      );
-    }
+  try {
+    const swapResult = await applyDependencyRecommendation(project, dep);
+    res.json({ ...swapResult, project: getProjectById(project.id) });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }
-
-  addAuditLog({
-    projectId: project.id,
-    moduleId: null,
-    actor: 'Analizador de Dependencias',
-    action: 'dependency_swapped',
-    summary: `${nextApplied ? 'Aplicada' : 'Revertida'} optimización de dependencia: ${dep.packageName}`,
-    details: `Alternativa: ${dep.recommendedAlternative} (${dep.estimatedGain}).`,
-    canRollback: nextApplied,
-  });
-
-  res.json({ project: getProjectById(project.id) });
 });
 
-app.post('/api/projects/:projectId/web-optimizer', (req, res) => {
+app.post('/api/projects/:projectId/web-optimizer', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -789,22 +1024,22 @@ app.post('/api/projects/:projectId/web-optimizer', (req, res) => {
   res.json({ report, project: getProjectById(project.id) });
 });
 
-app.post('/api/network/probe', async (req, res) => {
-  const { url, antiSsrf } = req.body as { url?: string; antiSsrf?: boolean };
+app.post('/api/network/probe', requireAdminAuth, async (req, res) => {
+  const { url } = req.body as { url?: string };
   if (!url) {
     res.status(400).json({ error: 'URL requerida' });
     return;
   }
-  const result = await probeNetworkTarget(url, antiSsrf ?? true);
+  const result = await probeNetworkTarget(url);
   res.json({ result, recentProbes: getRecentNetworkProbes(), securityEvents: getSecurityEvents(20) });
 });
 
-app.post('/api/cache/clear', (_req, res) => {
+app.post('/api/cache/clear', requireAdminAuth, (_req, res) => {
   novaCache.clear();
   res.json({ cacheStats: novaCache.stats() });
 });
 
-app.get('/api/projects/:projectId/files', (req, res) => {
+app.get('/api/projects/:projectId/files', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -813,7 +1048,7 @@ app.get('/api/projects/:projectId/files', (req, res) => {
   res.json({ files: listWorkspaceFiles(project) });
 });
 
-app.get('/api/projects/:projectId/files/content', (req, res) => {
+app.get('/api/projects/:projectId/files/content', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -831,7 +1066,7 @@ app.get('/api/projects/:projectId/files/content', (req, res) => {
   }
 });
 
-app.delete('/api/projects/:projectId', (req, res) => {
+app.delete('/api/projects/:projectId', requireAdminAuth, (req, res) => {
   try {
     const project = getProjectById(req.params.projectId);
     if (!project) {
@@ -849,7 +1084,7 @@ app.delete('/api/projects/:projectId', (req, res) => {
   }
 });
 
-app.patch('/api/projects/:projectId/weights', (req, res) => {
+app.patch('/api/projects/:projectId/weights', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -878,7 +1113,7 @@ app.patch('/api/projects/:projectId/weights', (req, res) => {
   res.json({ project: getProjectById(project.id) });
 });
 
-app.post('/api/projects/:projectId/security/scan', (req, res) => {
+app.post('/api/projects/:projectId/security/scan', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -888,7 +1123,7 @@ app.post('/api/projects/:projectId/security/scan', (req, res) => {
   res.json({ findings, scannedAt: new Date().toISOString() });
 });
 
-app.post('/api/projects/:projectId/modules/:moduleId/fuzz', async (req, res) => {
+app.post('/api/projects/:projectId/modules/:moduleId/fuzz', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -902,7 +1137,7 @@ app.post('/api/projects/:projectId/modules/:moduleId/fuzz', async (req, res) => 
   }
 });
 
-app.post('/api/projects/:projectId/policy-cycle', async (req, res) => {
+app.post('/api/projects/:projectId/policy-cycle', requireAdminAuth, async (req, res) => {
   try {
     const summary = await runAutonomousPolicyCycle(req.params.projectId);
     res.json({ summary, project: getProjectById(req.params.projectId) });
@@ -911,7 +1146,7 @@ app.post('/api/projects/:projectId/policy-cycle', async (req, res) => {
   }
 });
 
-app.post('/api/projects/:projectId/load-test', async (req, res) => {
+app.post('/api/projects/:projectId/load-test', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project || project.modules.length === 0) {
     res.status(404).json({ error: 'Proyecto o módulos no encontrados' });
@@ -928,7 +1163,7 @@ app.post('/api/projects/:projectId/load-test', async (req, res) => {
   const waves = Math.min(12, Math.max(1, Number(body.iterations ?? 3)));
   const privateAuth = Boolean(body.privateAuth);
 
-  const url = `http://127.0.0.1:${PORT}/api/projects/${project.id}/invoke/${mod.id}`;
+  const url = `http://127.0.0.1:${activeHttpPort}/api/projects/${project.id}/invoke/${mod.id}`;
   const latencies: number[] = [];
   let cacheHits = 0;
   let cacheBypasses = 0;
@@ -941,17 +1176,15 @@ app.post('/api/projects/:projectId/load-test', async (req, res) => {
     const batch = await Promise.all(
       Array.from({ length: concurrency }, async () => {
         const t0 = process.hrtime.bigint();
-        const headers: Record<string, string> = {};
+        const headers: Record<string, string> = { 'Accept-Encoding': 'br, gzip' };
         if (privateAuth) headers.Authorization = 'Bearer nova-private-session';
-        const resp = await fetch(url, { method: 'GET', headers });
+        const r = await rawHttp1Get(url, headers);
         const dt = Number(process.hrtime.bigint() - t0) / 1e6;
-        const cHeader = resp.headers.get('x-nova-cache') || 'MISS';
-        const wireBytes = Number(resp.headers.get('x-nova-wire-bytes') || 0) || (await resp.text()).length;
-        if (!resp.ok) errors += 1;
-        if (cHeader === 'HIT') cacheHits += 1;
-        else if (cHeader === 'BYPASS') cacheBypasses += 1;
+        if (r.status < 200 || r.status >= 400) errors += 1;
+        if (r.cache === 'HIT') cacheHits += 1;
+        else if (r.cache === 'BYPASS') cacheBypasses += 1;
         else cacheMisses += 1;
-        totalWireBytes += wireBytes;
+        totalWireBytes += r.wireBytes;
         return dt;
       }),
     );
@@ -982,7 +1215,7 @@ app.post('/api/projects/:projectId/load-test', async (req, res) => {
   });
 });
 
-app.get('/api/projects/:projectId/export', (req, res) => {
+app.get('/api/projects/:projectId/export', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -990,7 +1223,7 @@ app.get('/api/projects/:projectId/export', (req, res) => {
   }
   const payload = {
     exportedAt: new Date().toISOString(),
-    novaVersion: '2.0-TURBO',
+    novaVersion: '2.1-TURBO',
     manifest: {
       projectId: project.id,
       name: project.name,
@@ -1034,7 +1267,7 @@ app.get('/api/projects/:projectId/savings', (req, res) => {
   res.json(calculateProjectSavings(project));
 });
 
-app.post('/api/projects/:projectId/cache/layers-diag', (req, res) => {
+app.post('/api/projects/:projectId/cache/layers-diag', requireAdminAuth, (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
@@ -1043,7 +1276,7 @@ app.post('/api/projects/:projectId/cache/layers-diag', (req, res) => {
   res.json(runMultiLayerCacheDiagnostics(project));
 });
 
-app.post('/api/data/sql-bench', (req, res) => {
+app.post('/api/data/sql-bench', requireAdminAuth, (req, res) => {
   const action = ((req.body as { action?: 'measure' | 'create' | 'drop' })?.action ?? 'measure') as
     | 'measure'
     | 'create'
@@ -1051,19 +1284,18 @@ app.post('/api/data/sql-bench', (req, res) => {
   res.json(runSqlIndexBenchmark(action));
 });
 
-// Live Preview Static Server (Original vs NOVA Optimized)
-function servePreviewAsset(
+// Live Preview Static Asset Resolver (Path-confined, image/text MIME + real br/gzip)
+function resolvePreviewPayload(
   projectId: string,
   variant: 'original' | 'optimized',
   subPath: string,
-  req: express.Request,
-  res: express.Response,
-) {
+  acceptEncoding: string,
+): { status: number; headers: Record<string, string>; body: Buffer } {
   const project = getProjectById(projectId);
   if (!project) {
-    res.status(404).send('Proyecto no encontrado');
-    return;
+    return { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: Buffer.from('Proyecto no encontrado') };
   }
+  if (projectId === 'py-commerce-engine') ensureReferenceWebAssets(project.workspacePath);
   if (variant === 'optimized') {
     const optDir = path.join(project.workspacePath, 'public-optimized');
     if (!fs.existsSync(optDir)) {
@@ -1073,11 +1305,18 @@ function servePreviewAsset(
   const folder = variant === 'optimized' ? 'public-optimized' : 'public';
   const cleanRel = subPath.replace(/^\/+/, '') || 'index.html';
   const targetDir = path.resolve(project.workspacePath, folder);
-  const resolved = path.resolve(targetDir, cleanRel);
-  if (!resolved.startsWith(targetDir) || !fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
-    res.status(404).send('Asset no encontrado');
-    return;
+
+  let resolved: string;
+  try {
+    resolved = resolveSafePath(targetDir, cleanRel);
+  } catch {
+    return { status: 403, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: Buffer.from('Acceso denegado') };
   }
+
+  if (!fs.existsSync(resolved) || fs.lstatSync(resolved).isDirectory()) {
+    return { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: Buffer.from('Asset no encontrado') };
+  }
+
   const content = fs.readFileSync(resolved);
   const ext = path.extname(resolved).toLowerCase();
   const mime =
@@ -1087,25 +1326,62 @@ function servePreviewAsset(
         ? 'text/css; charset=utf-8'
         : ext === '.js' || ext === '.mjs'
           ? 'application/javascript; charset=utf-8'
-          : 'text/plain; charset=utf-8';
-  res.setHeader('Content-Type', mime);
-  res.setHeader('X-Nova-Raw-Bytes', String(content.length));
+          : ext === '.png'
+            ? 'image/png'
+            : ext === '.jpg' || ext === '.jpeg'
+              ? 'image/jpeg'
+              : ext === '.webp'
+                ? 'image/webp'
+                : ext === '.svg'
+                  ? 'image/svg+xml'
+                  : 'application/octet-stream';
+
+  const isTextCompressible = /\.(html?|css|m?js|svg|json)$/i.test(ext);
+  const headers: Record<string, string> = {
+    'Content-Type': mime,
+    'X-Nova-Raw-Bytes': String(content.length),
+    Vary: 'Accept-Encoding',
+  };
 
   if (variant === 'optimized') {
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    const acceptEnc = String(req.headers['accept-encoding'] || '');
-    if (acceptEnc.includes('br')) {
-      const br = zlib.brotliCompressSync(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
-      res.setHeader('Content-Encoding', 'br');
-      res.setHeader('X-Nova-Wire-Bytes', String(br.length));
-      res.send(br);
-      return;
+    headers['Cache-Control'] = ext === '.html' || ext === '.htm' ? 'public, max-age=60' : 'public, max-age=3600';
+    if (isTextCompressible) {
+      if (/\bbr\b/i.test(acceptEncoding)) {
+        const br = zlib.brotliCompressSync(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+        headers['Content-Encoding'] = 'br';
+        headers['X-Nova-Wire-Bytes'] = String(br.length);
+        return { status: 200, headers, body: br };
+      }
+      if (/\bgzip\b/i.test(acceptEncoding)) {
+        const gz = zlib.gzipSync(content, { level: 6 });
+        headers['Content-Encoding'] = 'gzip';
+        headers['X-Nova-Wire-Bytes'] = String(gz.length);
+        return { status: 200, headers, body: gz };
+      }
     }
   } else {
-    res.setHeader('Cache-Control', 'no-store');
+    headers['Cache-Control'] = 'no-store';
   }
-  res.setHeader('X-Nova-Wire-Bytes', String(content.length));
-  res.send(content);
+
+  headers['X-Nova-Wire-Bytes'] = String(content.length);
+  return { status: 200, headers, body: content };
+}
+
+function servePreviewAsset(
+  projectId: string,
+  variant: 'original' | 'optimized',
+  subPath: string,
+  req: Request,
+  res: Response,
+) {
+  const result = resolvePreviewPayload(
+    projectId,
+    variant,
+    subPath,
+    String(req.headers['accept-encoding'] || ''),
+  );
+  for (const [k, v] of Object.entries(result.headers)) res.setHeader(k, v);
+  res.status(result.status).send(result.body);
 }
 
 app.get('/preview/:projectId/original', (req, res) => {
@@ -1121,42 +1397,124 @@ app.get('/preview/:projectId/optimized/*', (req, res) => {
   servePreviewAsset(req.params.projectId, 'optimized', (req.params as Record<string, string>)[0] || 'index.html', req, res);
 });
 
-app.post('/api/projects/:projectId/preview-compare', async (req, res) => {
+async function fetchFullPageOverHttp(
+  port: number,
+  projectId: string,
+  variant: 'original' | 'optimized',
+  acceptEncoding: string,
+): Promise<{ ttfbMs: number; totalLoadMs: number; wireBytes: number; requestCount: number }> {
+  const basePath = `/preview/${projectId}/${variant}/`;
+  const htmlUrl = `http://127.0.0.1:${port}${basePath}index.html`;
+
+  const tStart = process.hrtime.bigint();
+  const htmlResp = await new Promise<{ ttfbMs: number; wireBytes: number; htmlText: string }>((resolve, reject) => {
+    const u = new URL(htmlUrl);
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: Number(u.port),
+        path: u.pathname,
+        method: 'GET',
+        headers: { 'Accept-Encoding': acceptEncoding },
+      },
+      (resp) => {
+        const ttfbMs = Number((Number(process.hrtime.bigint() - tStart) / 1e6).toFixed(2));
+        const chunks: Buffer[] = [];
+        resp.on('data', (c: Buffer) => chunks.push(c));
+        resp.on('end', () => {
+          const wireBuf = Buffer.concat(chunks);
+          const enc = String(resp.headers['content-encoding'] || '');
+          const decoded =
+            enc === 'br'
+              ? zlib.brotliDecompressSync(wireBuf).toString('utf8')
+              : enc === 'gzip'
+                ? zlib.gunzipSync(wireBuf).toString('utf8')
+                : wireBuf.toString('utf8');
+          resolve({ ttfbMs, wireBytes: wireBuf.length, htmlText: decoded });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+
+  // Extract linked stylesheets, scripts, and eager/referenced images
+  const assetRefs: string[] = [];
+  const hrefRegex = /<(?:link[^>]+href|script[^>]+src|img[^>]+src)\s*=\s*["']([^"']+)["']([^>]*)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hrefRegex.exec(htmlResp.htmlText)) !== null) {
+    const fullTag = m[0];
+    const ref = m[1].trim();
+    if (!ref || ref.startsWith('http://') || ref.startsWith('https://') || ref.startsWith('data:')) continue;
+    // Lazy-loaded images in optimized HTML are excluded from initial critical-path fetch
+    if (variant === 'optimized' && /^<img/i.test(fullTag) && /\bloading\s*=\s*["']lazy["']/i.test(fullTag)) {
+      continue;
+    }
+    const normalizedRef = ref.startsWith('/') ? `${basePath}${ref.replace(/^\/+/, '')}` : `${basePath}${ref}`;
+    if (!assetRefs.includes(normalizedRef)) assetRefs.push(normalizedRef);
+  }
+
+  const assetResults = await Promise.all(
+    assetRefs.map((assetPath) =>
+      rawHttp1Get(`http://127.0.0.1:${port}${assetPath}`, { 'Accept-Encoding': acceptEncoding }),
+    ),
+  );
+  const totalLoadMs = Number((Number(process.hrtime.bigint() - tStart) / 1e6).toFixed(2));
+  const totalBytes = htmlResp.wireBytes + assetResults.reduce((acc, a) => acc + a.wireBytes, 0);
+
+  return {
+    ttfbMs: htmlResp.ttfbMs,
+    totalLoadMs,
+    wireBytes: totalBytes,
+    requestCount: 1 + assetRefs.length,
+  };
+}
+
+app.post('/api/projects/:projectId/preview-compare', requireAdminAuth, async (req, res) => {
   const project = getProjectById(req.params.projectId);
   if (!project) {
     res.status(404).json({ error: 'Proyecto no encontrado' });
     return;
   }
-  runWebOptimizer(project, true);
+  const rep = runWebOptimizer(project, true);
 
-  const origUrl = `http://127.0.0.1:${PORT}/preview/${project.id}/original/index.html`;
-  const optUrl = `http://127.0.0.1:${PORT}/preview/${project.id}/optimized/index.html`;
+  const origMeasured = await fetchFullPageOverHttp(activeHttpPort, project.id, 'original', 'identity');
+  const optMeasured = await fetchFullPageOverHttp(activeHttpPort, project.id, 'optimized', 'br, gzip');
 
-  const t0 = process.hrtime.bigint();
-  const rOrig = await fetch(origUrl);
-  const origTtfbMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(2));
-  const origBytes = Number(rOrig.headers.get('x-nova-wire-bytes') || 0) || (await rOrig.arrayBuffer()).byteLength;
+  // Persist genuine HTTP-measured page load timings into web_report
+  rep.originalLoadScoreMs = origMeasured.totalLoadMs;
+  rep.optimizedLoadScoreMs = optMeasured.totalLoadMs;
+  rep.originalRequestCount = origMeasured.requestCount;
+  rep.optimizedRequestCount = optMeasured.requestCount;
+  rep.measurementMode = 'http_measured';
+  db.prepare('UPDATE projects SET web_report = ?, updated_at = ? WHERE id = ?').run(
+    JSON.stringify(rep),
+    new Date().toISOString(),
+    project.id,
+  );
 
-  const t1 = process.hrtime.bigint();
-  const rOpt = await fetch(optUrl, { headers: { 'Accept-Encoding': 'br, gzip' } });
-  const optTtfbMs = Number((Number(process.hrtime.bigint() - t1) / 1e6).toFixed(2));
-  const optBytes = Number(rOpt.headers.get('x-nova-wire-bytes') || 0) || (await rOpt.arrayBuffer()).byteLength;
-
-  const savingsPercent = origBytes > 0 ? Number((((origBytes - optBytes) / origBytes) * 100).toFixed(1)) : 0;
+  const savingsPercent =
+    origMeasured.wireBytes > 0
+      ? Number((((origMeasured.wireBytes - optMeasured.wireBytes) / origMeasured.wireBytes) * 100).toFixed(1))
+      : 0;
 
   const comparison: LivePageComparison = {
     originalUrl: `/preview/${project.id}/original/index.html`,
     optimizedUrl: `/preview/${project.id}/optimized/index.html`,
-    originalBytes: origBytes,
-    optimizedBytes: optBytes,
-    originalTtfbMs: origTtfbMs,
-    optimizedTtfbMs: optTtfbMs,
+    originalBytes: origMeasured.wireBytes,
+    optimizedBytes: optMeasured.wireBytes,
+    originalTtfbMs: origMeasured.ttfbMs,
+    optimizedTtfbMs: optMeasured.ttfbMs,
+    originalLoadMs: origMeasured.totalLoadMs,
+    optimizedLoadMs: optMeasured.totalLoadMs,
+    originalRequests: origMeasured.requestCount,
+    optimizedRequests: optMeasured.requestCount,
     savingsPercent: Math.max(0, savingsPercent),
   };
   res.json(comparison);
 });
 
-app.post('/api/console/exec', async (req, res) => {
+app.post('/api/console/exec', requireAdminAuth, async (req, res) => {
   const { projectId, command } = req.body as { projectId?: string; command?: string };
   const cmdRaw = String(command || '').trim();
   const executedAt = new Date().toISOString();
@@ -1184,7 +1542,7 @@ app.post('/api/console/exec', async (req, res) => {
         '  check               - Verifica runtimes y toolchains instalados',
         '  profile             - Ejecuta 1 ciclo de perfilado real sobre todos los módulos',
         '  analyze             - Ejecuta el analizador determinista (sin IA)',
-        '  web-opt             - Ejecuta NOVA WEB OPTIMIZER (esbuild + Brotli)',
+        '  web-opt             - Ejecuta NOVA WEB OPTIMIZER (WebP + esbuild + Brotli)',
         '  cache-stats         - Muestra estadísticas reales de las 4 capas de caché',
         '  sql-bench           - Ejecuta benchmark SQLite real con/sin índice (8,000 filas)',
         '  scan                - Escanea código y secretos en el workspace activo',
@@ -1214,7 +1572,7 @@ app.post('/api/console/exec', async (req, res) => {
     const stats = novaCache.stats();
     const lines = [
       `Proyecto: ${project.name} (${project.id})`,
-      `Gobernanza: ${project.governanceMode} | Workers persistentes activos: ${getWorkerPoolSize()}`,
+      `Gobernanza: ${project.governanceMode} | Workers persistentes activos: ${getWorkerPoolSize()} | HTTP/2: ${h2Server?.listening ? `puerto ${activeH2Port}` : 'desactivado'}`,
       `Caché: ${stats.entries} entradas | ${(stats.usedBytes / 1024).toFixed(1)} KB | HitRate ${stats.hitRatePercent}% | Privadas excluidas: ${stats.bypassesPrivacy}`,
       ...project.modules.map((m) => {
         const av = m.versions.find((v) => v.id === m.activeVersionId) ?? m.versions[0];
@@ -1311,6 +1669,190 @@ app.post('/api/console/exec', async (req, res) => {
   reply(false, `Comando no reconocido: '${cmdRaw}'. Escribe 'help' para ver la lista de comandos.`);
 });
 
+// Structured Global JSON Error Handler (prevents stack trace leakage)
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  const status = typeof (err as { status?: number })?.status === 'number' ? (err as { status: number }).status : 500;
+  const message =
+    status < 500 && err instanceof Error
+      ? err.message
+      : 'Error interno procesando la solicitud.';
+  if (!res.headersSent) {
+    res.status(status).json({ error: message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Real HTTP/2 Secure Server Companion (ALPN h2 + Brotli + NOVA CACHE)
+// ---------------------------------------------------------------------------
+
+function ensureLocalhostCert(): { key: Buffer; cert: Buffer } | null {
+  const certDir = path.join(NOVA_DATA_DIR, 'certs');
+  fs.mkdirSync(certDir, { recursive: true });
+  const keyPath = path.join(certDir, 'localhost-key.pem');
+  const certPath = path.join(certDir, 'localhost-cert.pem');
+  if (!fs.existsSync(keyPath) || !fs.existsSync(certPath)) {
+    try {
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'ec',
+          '-pkeyopt',
+          'ec_paramgen_curve:prime256v1',
+          '-nodes',
+          '-keyout',
+          keyPath,
+          '-out',
+          certPath,
+          '-days',
+          '30',
+          '-subj',
+          '/CN=127.0.0.1',
+        ],
+        { stdio: 'ignore', timeout: 6000 },
+      );
+    } catch {
+      return null;
+    }
+  }
+  return {
+    key: fs.readFileSync(keyPath),
+    cert: fs.readFileSync(certPath),
+  };
+}
+
+export async function startHttp2Companion(preferredPort = PORT + 1): Promise<number | null> {
+  const tlsCreds = ensureLocalhostCert();
+  if (!tlsCreds) return null;
+
+  const server = http2.createSecureServer({
+    key: tlsCreds.key,
+    cert: tlsCreds.cert,
+    allowHTTP1: true,
+  });
+
+  server.on('session', (sess) => {
+    activeH2Sessions.add(sess);
+    sess.on('close', () => activeH2Sessions.delete(sess));
+  });
+
+  server.on('request', async (req, res) => {
+    const reqUrl = new URL(req.url || '/', 'https://127.0.0.1');
+    const pathname = reqUrl.pathname;
+
+    // 1. /api/projects/:projectId/invoke/:moduleId
+    const invokeMatch = /^\/api\/projects\/([^/]+)\/invoke\/([^/]+)$/.exec(pathname);
+    if (invokeMatch) {
+      let bodyObj: Record<string, unknown> | undefined;
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const ch of req) chunks.push(ch as Buffer);
+        const txt = Buffer.concat(chunks).toString('utf8');
+        if (txt) {
+          try {
+            bodyObj = JSON.parse(txt) as Record<string, unknown>;
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'JSON inválido' }));
+            return;
+          }
+        }
+      }
+
+      const result = await executeModuleRequest({
+        projectId: decodeURIComponent(invokeMatch[1]),
+        moduleId: decodeURIComponent(invokeMatch[2]),
+        method: req.method || 'GET',
+        headers: req.headers,
+        body: bodyObj,
+        endpointUrl: pathname,
+        protocol: `h${req.httpVersion}`,
+      });
+
+      const rawBuf = Buffer.from(JSON.stringify(result.body), 'utf8');
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      const hdrs: Record<string, string> = {
+        'Content-Type': 'application/json; charset=utf-8',
+        Vary: 'Accept-Encoding',
+        'X-Nova-Raw-Bytes': String(rawBuf.length),
+        ...result.headers,
+      };
+      let outBuf = rawBuf;
+      if (result.allowCompression && rawBuf.length >= 128) {
+        if (/\bbr\b/i.test(acceptEnc)) {
+          outBuf = zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+          hdrs['Content-Encoding'] = 'br';
+        } else if (/\bgzip\b/i.test(acceptEnc)) {
+          outBuf = zlib.gzipSync(rawBuf, { level: 6 });
+          hdrs['Content-Encoding'] = 'gzip';
+        }
+      }
+      hdrs['X-Nova-Wire-Bytes'] = String(outBuf.length);
+      res.writeHead(result.status, hdrs);
+      res.end(outBuf);
+      return;
+    }
+
+    // 2. /preview/:projectId/:variant/*
+    const prevMatch = /^\/preview\/([^/]+)\/(original|optimized)(?:\/(.*))?$/.exec(pathname);
+    if (prevMatch) {
+      const payload = resolvePreviewPayload(
+        decodeURIComponent(prevMatch[1]),
+        prevMatch[2] as 'original' | 'optimized',
+        prevMatch[3] || 'index.html',
+        String(req.headers['accept-encoding'] || ''),
+      );
+      res.writeHead(payload.status, payload.headers);
+      res.end(payload.body);
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Ruta HTTP/2 no encontrada' }));
+  });
+
+  return new Promise((resolve) => {
+    server.once('error', () => {
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        const bound = typeof addr === 'object' && addr ? addr.port : null;
+        h2Server = server;
+        activeH2Port = bound;
+        resolve(bound);
+      });
+    });
+    server.listen(preferredPort, '127.0.0.1', () => {
+      const addr = server.address();
+      const bound = typeof addr === 'object' && addr ? addr.port : preferredPort;
+      h2Server = server;
+      activeH2Port = bound;
+      resolve(bound);
+    });
+  });
+}
+
+export function setRuntimeHttpPort(port: number): void {
+  activeHttpPort = port;
+}
+
+export async function stopHttp2Companion(): Promise<void> {
+  for (const sess of activeH2Sessions) {
+    try {
+      sess.destroy();
+    } catch {
+      // Ignore already closed session
+    }
+  }
+  activeH2Sessions.clear();
+  if (!h2Server) return;
+  const s = h2Server;
+  h2Server = null;
+  activeH2Port = null;
+  await new Promise<void>((resolve) => s.close(() => resolve()));
+}
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1326,9 +1868,21 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`NOVA + NOVA TURBO escuchando en http://0.0.0.0:${PORT}`);
+  await startHttp2Companion(PORT + 1);
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    activeHttpPort = PORT;
+    console.log(
+      `NOVA + NOVA TURBO escuchando en http://0.0.0.0:${PORT}${activeH2Port ? ` (HTTP/2 h2 en https://127.0.0.1:${activeH2Port})` : ''}`,
+    );
   });
+  return server;
 }
 
-startServer();
+const isMainEntry =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainEntry) {
+  void startServer();
+}

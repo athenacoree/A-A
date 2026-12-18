@@ -6,13 +6,16 @@ import {
   GitBranch,
   GitCompare,
   History,
+  KeyRound,
   LayoutDashboard,
+  Lock,
   Menu,
   Moon,
   Play,
   Rocket,
   Shield,
   Sun,
+  Unlock,
   X,
   Zap,
 } from 'lucide-react';
@@ -22,6 +25,7 @@ import { ProfilerAndOptimize } from './components/ProfilerAndOptimize.tsx';
 import { ProjectsAndArch } from './components/ProjectsAndArch.tsx';
 import type {
   AuditEntry,
+  AuthStatus,
   CodeSecurityFinding,
   ConsoleCommandResult,
   LanguageWeights,
@@ -74,20 +78,54 @@ export default function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
+  // Admin session stored strictly in React memory (never persisted to localStorage/sessionStorage)
+  const [adminToken, setAdminToken] = useState<string>('');
+  const [authStatus, setAuthStatus] = useState<AuthStatus>({
+    initialized: true,
+    authenticated: false,
+    source: 'unconfigured',
+  });
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authPasscode, setAuthPasscode] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+
   useEffect(() => {
     const root = document.documentElement;
     if (dark) root.classList.add('dark');
     else root.classList.remove('dark');
   }, [dark]);
 
+  const authFetch = useCallback(
+    async (url: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers || {});
+      if (adminToken) headers.set('Authorization', `Bearer ${adminToken}`);
+      const res = await fetch(url, { ...init, headers });
+      if (res.status === 401) {
+        setAdminToken('');
+        setAuthStatus((prev) => ({ ...prev, authenticated: false }));
+        setShowAuthModal(true);
+      }
+      return res;
+    },
+    [adminToken],
+  );
+
   const refreshData = useCallback(async (targetProjectId?: string) => {
     try {
-      const [ovRes, prRes] = await Promise.all([
+      const authHeaders: Record<string, string> = adminToken
+        ? { Authorization: `Bearer ${adminToken}` }
+        : {};
+      const [ovRes, prRes, authRes] = await Promise.all([
         fetch('/api/overview'),
         fetch('/api/projects'),
+        fetch('/api/auth/status', { headers: authHeaders }),
       ]);
       const ovData = (await ovRes.json()) as SystemOverview;
       const prData = (await prRes.json()) as ProjectRecord[];
+      if (authRes.ok) {
+        const aData = (await authRes.json()) as AuthStatus;
+        setAuthStatus(aData);
+      }
 
       setOverview(ovData);
       setProjects(prData);
@@ -120,7 +158,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, adminToken]);
 
   useEffect(() => {
     void refreshData();
@@ -150,12 +188,50 @@ export default function App() {
     }
   };
 
+  const handleSubmitAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const endpoint = authStatus.initialized ? '/api/auth/login' : '/api/auth/setup';
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode: authPasscode }),
+    });
+    const data = (await res.json()) as { token?: string; status?: AuthStatus; error?: string };
+    if (!res.ok || !data.token) {
+      setAuthError(data.error || 'No se pudo autenticar.');
+      return;
+    }
+    setAdminToken(data.token);
+    if (data.status) setAuthStatus(data.status);
+    setAuthPasscode('');
+    setShowAuthModal(false);
+    setNotice({
+      kind: 'ok',
+      text: authStatus.initialized
+        ? 'Sesión administrativa NOVA desbloqueada.'
+        : 'Clave administrativa inicial configurada y sesión iniciada.',
+    });
+  };
+
+  const handleLogoutAdmin = async () => {
+    if (adminToken) {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }).catch(() => undefined);
+    }
+    setAdminToken('');
+    setAuthStatus((prev) => ({ ...prev, authenticated: false }));
+    setNotice({ kind: 'ok', text: 'Sesión administrativa bloqueada.' });
+  };
+
   const handleRunProfile = async (runs = 3) => {
     if (!activeProject) return;
     await runAction(
       'profile',
       async () => {
-        const res = await fetch(`/api/projects/${activeProject.id}/profile`, {
+        const res = await authFetch(`/api/projects/${activeProject.id}/profile`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ runs }),
@@ -171,12 +247,15 @@ export default function App() {
   const handleUpdateTurbo = async (patch: Partial<TurboLayerState>) => {
     if (!activeProject) return;
     await runAction('turbo-patch', async () => {
-      const res = await fetch(`/api/projects/${activeProject.id}/turbo`, {
+      const res = await authFetch(`/api/projects/${activeProject.id}/turbo`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ turboState: patch }),
       });
-      if (!res.ok) throw new Error('No se pudo actualizar NOVA TURBO');
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error((data as { error?: string }).error || 'No se pudo actualizar NOVA TURBO');
+      }
       await refreshData(activeProject.id);
     });
   };
@@ -186,7 +265,7 @@ export default function App() {
     await runAction(
       'web-opt',
       async () => {
-        const res = await fetch(`/api/projects/${activeProject.id}/web-optimizer`, {
+        const res = await authFetch(`/api/projects/${activeProject.id}/web-optimizer`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ apply }),
@@ -196,7 +275,7 @@ export default function App() {
         await refreshData(activeProject.id);
       },
       apply
-        ? 'Assets frontend optimizados con esbuild y Brotli.'
+        ? 'Assets frontend optimizados (WebP, esbuild y Brotli).'
         : 'Auditoría frontend completada.',
     );
   };
@@ -205,7 +284,11 @@ export default function App() {
     await runAction(
       'cache-clear',
       async () => {
-        await fetch('/api/cache/clear', { method: 'POST' });
+        const res = await authFetch('/api/cache/clear', { method: 'POST' });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error((data as { error?: string }).error || 'No se pudo vaciar la caché');
+        }
         await refreshData(activeProject?.id);
       },
       'NOVA CACHE vaciada.',
@@ -215,7 +298,7 @@ export default function App() {
   const handleRunHttpBench = async () => {
     if (!activeProject) return null;
     return runAction('http-bench', async () => {
-      const res = await fetch(`/api/projects/${activeProject.id}/turbo/http-bench`, {
+      const res = await authFetch(`/api/projects/${activeProject.id}/turbo/http-bench`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -227,7 +310,7 @@ export default function App() {
 
   const handleProbeNetwork = async (url: string): Promise<NetworkProbeResult | null> => {
     return runAction('net-probe', async () => {
-      const res = await fetch('/api/network/probe', {
+      const res = await authFetch('/api/network/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -247,7 +330,7 @@ export default function App() {
     await runAction(
       'analyze',
       async () => {
-        const res = await fetch(`/api/projects/${activeProject.id}/analyze`, { method: 'POST' });
+        const res = await authFetch(`/api/projects/${activeProject.id}/analyze`, { method: 'POST' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Error analizando módulos');
         await refreshData(activeProject.id);
@@ -262,7 +345,7 @@ export default function App() {
   ) => {
     if (!activeProject) return;
     await runAction(`prep:${proposalId}`, async () => {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/projects/${activeProject.id}/proposals/${proposalId}/prepare`,
         {
           method: 'POST',
@@ -287,7 +370,7 @@ export default function App() {
     return runAction(
       'batch',
       async () => {
-        const res = await fetch(`/api/projects/${activeProject.id}/proposals/batch`, {
+        const res = await authFetch(`/api/projects/${activeProject.id}/proposals/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ proposalIds }),
@@ -306,7 +389,7 @@ export default function App() {
     await runAction(
       'weights',
       async () => {
-        const res = await fetch(`/api/projects/${activeProject.id}/weights`, {
+        const res = await authFetch(`/api/projects/${activeProject.id}/weights`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(weights),
@@ -322,7 +405,7 @@ export default function App() {
   const handleRunPolicyCycle = async () => {
     if (!activeProject) return;
     await runAction('policy-cycle', async () => {
-      const res = await fetch(`/api/projects/${activeProject.id}/policy-cycle`, { method: 'POST' });
+      const res = await authFetch(`/api/projects/${activeProject.id}/policy-cycle`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Error ejecutando ciclo autónomo');
       await refreshData(activeProject.id);
@@ -337,7 +420,7 @@ export default function App() {
   const handleRunFuzz = async (moduleId: string) => {
     if (!activeProject) return null;
     return runAction(`fuzz:${moduleId}`, async () => {
-      const res = await fetch(`/api/projects/${activeProject.id}/modules/${moduleId}/fuzz`, {
+      const res = await authFetch(`/api/projects/${activeProject.id}/modules/${moduleId}/fuzz`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -357,11 +440,12 @@ export default function App() {
     await runAction(
       `dep:${depId}`,
       async () => {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/projects/${activeProject.id}/dependencies/${depId}/apply`,
           { method: 'POST' },
         );
-        if (!res.ok) throw new Error('Error actualizando dependencia');
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error((data as { error?: string }).error || 'Error actualizando dependencia');
         await refreshData(activeProject.id);
       },
       'Manifiesto de dependencias actualizado.',
@@ -378,7 +462,7 @@ export default function App() {
     return runAction(
       `deploy:${moduleId}`,
       async () => {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/projects/${activeProject.id}/modules/${moduleId}/deploy`,
           {
             method: 'POST',
@@ -404,7 +488,7 @@ export default function App() {
     await runAction(
       `rollback:${moduleId}`,
       async () => {
-        const res = await fetch(
+        const res = await authFetch(
           `/api/projects/${activeProject.id}/modules/${moduleId}/rollback`,
           {
             method: 'POST',
@@ -431,7 +515,7 @@ export default function App() {
     await runAction(
       'import',
       async () => {
-        const res = await fetch('/api/projects/import', {
+        const res = await authFetch('/api/projects/import', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -449,7 +533,7 @@ export default function App() {
     await runAction(
       `del:${projectId}`,
       async () => {
-        const res = await fetch(`/api/projects/${projectId}`, { method: 'DELETE' });
+        const res = await authFetch(`/api/projects/${projectId}`, { method: 'DELETE' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'No se pudo eliminar el proyecto');
         await refreshData('py-commerce-engine');
@@ -461,7 +545,7 @@ export default function App() {
   const handleUpdateSourceAndWatch = async (moduleId: string, sourceCode: string) => {
     if (!activeProject) return null;
     return runAction('watch', async () => {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/projects/${activeProject.id}/modules/${moduleId}/update-source`,
         {
           method: 'POST',
@@ -499,7 +583,7 @@ export default function App() {
   const handleRunSecurityScan = async (): Promise<CodeSecurityFinding[] | null> => {
     if (!activeProject) return null;
     return runAction('sec-scan', async () => {
-      const res = await fetch(`/api/projects/${activeProject.id}/security/scan`, {
+      const res = await authFetch(`/api/projects/${activeProject.id}/security/scan`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -511,7 +595,7 @@ export default function App() {
 
   const handleExecConsole = async (command: string): Promise<ConsoleCommandResult | null> => {
     return runAction('console', async () => {
-      const res = await fetch('/api/console/exec', {
+      const res = await authFetch('/api/console/exec', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectId: activeProject?.id, command }),
@@ -595,7 +679,24 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1">
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-2">
+          <button
+            type="button"
+            onClick={() => (adminToken ? void handleLogoutAdmin() : setShowAuthModal(true))}
+            className={`w-full px-2.5 py-1.5 rounded-md border text-xs font-medium flex items-center justify-between cursor-pointer ${
+              adminToken
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              {adminToken ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+              {adminToken ? 'Admin Activo' : 'Admin Bloqueado'}
+            </span>
+            <span className="text-[11px] underline">
+              {adminToken ? 'Bloquear' : authStatus.initialized ? 'Entrar' : 'Configurar'}
+            </span>
+          </button>
           <div>
             {activeProject.turboState.aiOptionalEnabled
               ? 'Modo: Determinista + IA Opcional'
@@ -674,6 +775,8 @@ export default function App() {
               samples={samples}
               auditLogs={auditLogs}
               busyAction={busyAction}
+              authToken={adminToken}
+              onRequireAuth={() => setShowAuthModal(true)}
               onNavigate={(v) => setView(v as NavView)}
               onRunProfile={() => handleRunProfile(3)}
               onUpdateTurbo={handleUpdateTurbo}
@@ -692,6 +795,8 @@ export default function App() {
               projects={projects}
               activeProject={activeProject}
               busyAction={busyAction}
+              authToken={adminToken}
+              onRequireAuth={() => setShowAuthModal(true)}
               onSelectProject={(id) => void refreshData(id)}
               onImportProject={handleImportProject}
               onDeleteProject={handleDeleteProject}
@@ -743,6 +848,85 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Admin Authentication Modal (in-memory Bearer token) */}
+      {showAuthModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitAuth}
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <KeyRound className="w-5 h-5 text-blue-500 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                    {authStatus.initialized
+                      ? 'Desbloquear Administración NOVA'
+                      : 'Configurar Clave Administrativa Inicial'}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {authStatus.initialized
+                      ? 'Introduce la clave administrativa para ejecutar mutaciones, despliegues y lecturas de archivos.'
+                      : 'Primera ejecución: define una clave (mínimo 6 caracteres) para proteger las rutas administrativas.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAuthModal(false);
+                  setAuthError(null);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Clave administrativa
+              </label>
+              <input
+                type="password"
+                required
+                minLength={authStatus.initialized ? 1 : 6}
+                autoFocus
+                value={authPasscode}
+                onChange={(e) => setAuthPasscode(e.target.value)}
+                placeholder={authStatus.initialized ? '••••••••' : 'Mínimo 6 caracteres'}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white"
+              />
+            </div>
+
+            {authError && (
+              <div className="p-2.5 text-xs bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-md text-red-700 dark:text-red-300">
+                {authError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAuthModal(false);
+                  setAuthError(null);
+                }}
+                className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
+              >
+                {authStatus.initialized ? 'Desbloquear' : 'Guardar y Desbloquear'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

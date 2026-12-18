@@ -18,6 +18,8 @@ interface ProjectsAndArchProps {
   projects: ProjectRecord[];
   activeProject: ProjectRecord;
   busyAction: string | null;
+  authToken: string;
+  onRequireAuth: () => void;
   onSelectProject: (id: string) => void;
   onImportProject: (payload: {
     name: string;
@@ -40,6 +42,8 @@ export const ProjectsAndArch: React.FC<ProjectsAndArchProps> = ({
   projects,
   activeProject,
   busyAction,
+  authToken,
+  onRequireAuth,
   onSelectProject,
   onImportProject,
   onDeleteProject,
@@ -78,20 +82,46 @@ def compute(payload):
   const [wsFiles, setWsFiles] = useState<WorkspaceFileEntry[]>([]);
   const [openedFile, setOpenedFile] = useState<{ relativePath: string; language: string; content: string } | null>(null);
 
+  const [filesLocked, setFilesLocked] = useState(false);
+
   useEffect(() => {
-    fetch(`/api/projects/${activeProject.id}/files`)
-      .then((r) => (r.ok ? r.json() : null))
+    if (!authToken) {
+      setWsFiles([]);
+      setOpenedFile(null);
+      setFilesLocked(true);
+      return;
+    }
+    fetch(`/api/projects/${activeProject.id}/files`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then((r) => {
+        if (r.status === 401) {
+          setFilesLocked(true);
+          return null;
+        }
+        setFilesLocked(false);
+        return r.ok ? r.json() : null;
+      })
       .then((d) => {
         if (d?.files) setWsFiles(d.files as WorkspaceFileEntry[]);
         setOpenedFile(null);
       })
       .catch(() => undefined);
-  }, [activeProject.id, activeProject.updatedAt]);
+  }, [activeProject.id, activeProject.updatedAt, authToken]);
 
   const handleOpenWorkspaceFile = async (relPath: string) => {
+    if (!authToken) {
+      onRequireAuth();
+      return;
+    }
     const res = await fetch(
       `/api/projects/${activeProject.id}/files/content?path=${encodeURIComponent(relPath)}`,
+      { headers: { Authorization: `Bearer ${authToken}` } },
     );
+    if (res.status === 401) {
+      onRequireAuth();
+      return;
+    }
     if (res.ok) {
       setOpenedFile((await res.json()) as { relativePath: string; language: string; content: string });
     }
@@ -492,7 +522,18 @@ def compute(payload):
               ))}
             </div>
             <div className="lg:col-span-2 p-4 bg-slate-50 dark:bg-slate-950/70">
-              {openedFile ? (
+              {filesLocked ? (
+                <div className="h-full flex flex-col items-center justify-center gap-3 text-xs text-slate-500 py-10">
+                  <span>Desbloquea la sesión Admin para inspeccionar archivos locales del workspace.</span>
+                  <button
+                    type="button"
+                    onClick={onRequireAuth}
+                    className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md cursor-pointer"
+                  >
+                    Desbloquear Sesión Admin
+                  </button>
+                </div>
+              ) : openedFile ? (
                 <div className="space-y-2">
                   <div className="text-xs font-mono text-slate-500 flex items-center justify-between">
                     <span>{openedFile.relativePath}</span>

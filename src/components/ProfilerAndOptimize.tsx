@@ -480,6 +480,11 @@ export const ProfilerAndOptimize: React.FC<ProfilerAndOptimizeProps> = ({
                         {dep.packageName}
                       </div>
                       <div className="text-slate-500">{dep.manifestFile} · {dep.severity}</div>
+                      {dep.installStatus && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {dep.installStatus}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-3 text-slate-600 dark:text-slate-300 max-w-xs">{dep.issue}</td>
                     <td className="py-3 px-3 font-mono text-emerald-600 dark:text-emerald-400">

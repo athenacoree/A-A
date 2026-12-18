@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as esbuild from 'esbuild';
 import type {
   BenchmarkMetrics,
   LanguageAdapterInfo,
@@ -13,6 +14,68 @@ import type {
 import { addSecurityEvent, SANDBOXES_DIR } from './db.ts';
 
 let cachedAdapters: LanguageAdapterInfo[] | null = null;
+let cachedPrlimitAvailable: boolean | null = null;
+
+function hasPrlimit(): boolean {
+  if (cachedPrlimitAvailable !== null) return cachedPrlimitAvailable;
+  try {
+    execFileSync('prlimit', ['--version'], { stdio: 'ignore', timeout: 2000 });
+    cachedPrlimitAvailable = true;
+  } catch {
+    cachedPrlimitAvailable = false;
+  }
+  return cachedPrlimitAvailable;
+}
+
+function buildSandboxedSpawn(
+  cmd: string,
+  args: string[],
+  sandboxDir: string,
+  kind: 'python' | 'node' | 'native',
+): { bin: string; fullArgs: string[] } {
+  const realSandbox = fs.existsSync(sandboxDir) ? fs.realpathSync(sandboxDir) : path.resolve(sandboxDir);
+  if (kind === 'node') {
+    const nodeArgs = [
+      '--max-old-space-size=128',
+      '--permission',
+      `--allow-fs-read=${realSandbox}`,
+      ...args,
+    ];
+    if (hasPrlimit()) {
+      return {
+        bin: 'prlimit',
+        fullArgs: ['--cpu=10', '--fsize=1048576', '--nofile=64', '--core=0', cmd, ...nodeArgs],
+      };
+    }
+    return { bin: cmd, fullArgs: nodeArgs };
+  }
+  if (hasPrlimit()) {
+    return {
+      bin: 'prlimit',
+      fullArgs: ['--as=268435456', '--cpu=10', '--fsize=1048576', '--nofile=64', '--core=0', cmd, ...args],
+    };
+  }
+  return { bin: cmd, fullArgs: args };
+}
+
+const PYTHON_SANDBOX_PRELUDE = `
+import os, resource, sys
+try:
+    resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+except Exception:
+    pass
+_NOVA_SANDBOX = os.path.realpath(os.path.dirname(sys.argv[1]))
+def _nova_audit(event, args):
+    if event in ("subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.fork", "ctypes.dlopen"):
+        raise PermissionError("Operación bloqueada por NOVA Shield sandbox: " + event)
+    if event == "socket.connect":
+        raise PermissionError("Acceso de red saliente bloqueado en sandbox")
+    if event == "open" and len(args) >= 2 and isinstance(args[1], str) and any(m in args[1] for m in ("w", "a", "x", "+")):
+        raise PermissionError("Escritura en disco bloqueada en sandbox")
+sys.addaudithook(_nova_audit)
+`;
 
 function probeCommand(cmd: string, args: string[]): string | null {
   try {
@@ -79,9 +142,9 @@ export function probeLanguageAdapters(force = false): LanguageAdapterInfo[] {
       language: 'rust',
       available: Boolean(rustVersion),
       version: rustVersion,
-      compilerOrRuntime: 'rustc / cargo --release',
+      compilerOrRuntime: 'rustc -O / cargo --release',
       command: 'rustc',
-      capabilities: ['Seguridad de memoria en compilación', 'Rendimiento nativo SIMD'],
+      capabilities: ['Seguridad de memoria en compilación', 'Binario nativo con prlimit', 'Soporte completo al instalar rustc'],
       restrictions: rustVersion
         ? ['Compilación inicial más lenta que C++/Go']
         : ['Compilador rustc no instalado en este contenedor; autodetección activa'],
@@ -95,11 +158,23 @@ export function probeLanguageAdapters(force = false): LanguageAdapterInfo[] {
       version: goVersion,
       compilerOrRuntime: 'go build',
       command: 'go',
-      capabilities: ['Goroutines concurrentes ligeras', 'Servicios HTTP/gRPC rápidos'],
+      capabilities: ['Goroutines concurrentes ligeras', 'Binario estático con prlimit', 'Soporte completo al instalar go'],
       restrictions: goVersion
         ? ['Recolector de basura ligero']
         : ['Toolchain go no instalado en este contenedor; autodetección activa'],
       health: goVersion ? 'ready' : 'missing_toolchain',
+    },
+    {
+      id: 'adapter_typescript',
+      name: 'TypeScript (esbuild + V8)',
+      language: 'typescript',
+      available: true,
+      version: `esbuild + Node ${nodeVersion}`,
+      compilerOrRuntime: 'esbuild -> V8 Sandbox (--permission)',
+      command: 'node',
+      capabilities: ['Transpilación instantánea esbuild', 'Tipado estricto de contrato', 'Ejecución aislada V8'],
+      restrictions: ['Comparte modelo single-thread V8 por worker'],
+      health: 'ready',
     },
   ];
 
@@ -296,6 +371,44 @@ interface PersistentWorker {
 }
 
 const workerPool = new Map<string, PersistentWorker>();
+const MAX_WORKERS = 16;
+const WORKER_IDLE_MS = 5 * 60 * 1000;
+
+function evictWorkersIfNeeded(): void {
+  const now = Date.now();
+  for (const [key, w] of workerPool.entries()) {
+    if (!w.alive || w.child.killed || now - w.lastUsedAt > WORKER_IDLE_MS) {
+      w.alive = false;
+      try {
+        w.child.kill('SIGKILL');
+      } catch {
+        // Ignore dead process
+      }
+      workerPool.delete(key);
+    }
+  }
+  while (workerPool.size >= MAX_WORKERS) {
+    let oldestKey: string | null = null;
+    let oldestTime = Number.POSITIVE_INFINITY;
+    for (const [key, w] of workerPool.entries()) {
+      if (w.lastUsedAt < oldestTime && !w.pendingResolve) {
+        oldestTime = w.lastUsedAt;
+        oldestKey = key;
+      }
+    }
+    if (!oldestKey) break;
+    const victim = workerPool.get(oldestKey);
+    if (victim) {
+      victim.alive = false;
+      try {
+        victim.child.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+    }
+    workerPool.delete(oldestKey);
+  }
+}
 
 export function getWorkerPoolSize(): number {
   let count = 0;
@@ -319,6 +432,21 @@ export function invalidateWorker(versionId: string): void {
   }
 }
 
+export function shutdownAllWorkers(): void {
+  for (const [key, w] of workerPool.entries()) {
+    w.alive = false;
+    try {
+      w.child.stdin?.destroy();
+      w.child.stdout?.destroy();
+      w.child.stderr?.destroy();
+      w.child.kill('SIGKILL');
+    } catch {
+      // Ignore already dead process
+    }
+    workerPool.delete(key);
+  }
+}
+
 function getOrSpawnWorker(
   projectId: string,
   moduleId: string,
@@ -332,12 +460,14 @@ function getOrSpawnWorker(
     return existing;
   }
 
+  evictWorkersIfNeeded();
+
   const sandboxDir = path.dirname(artifactPath);
   let child: ChildProcessWithoutNullStreams;
 
   if (version.language === 'python') {
-    const loopCode = `
-import json, resource, sys, time, importlib.util
+    const loopCode = `${PYTHON_SANDBOX_PRELUDE}
+import json, time, importlib.util
 spec = importlib.util.spec_from_file_location("nova_mod", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -357,7 +487,8 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({"error": str(exc)}) + "\\n")
         sys.stdout.flush()
 `;
-    child = spawn('python3', ['-u', '-c', loopCode, artifactPath], {
+    const spawned = buildSandboxedSpawn('python3', ['-u', '-c', loopCode, artifactPath], sandboxDir, 'python');
+    child = spawn(spawned.bin, spawned.fullArgs, {
       cwd: sandboxDir,
       env: sanitizedSandboxEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -383,7 +514,13 @@ rl.on('line', async (line) => {
   }
 });
 `;
-    child = spawn('node', ['--input-type=module', '-e', loopCode, artifactPath], {
+    const spawned = buildSandboxedSpawn(
+      'node',
+      ['--input-type=module', '-e', loopCode, artifactPath],
+      sandboxDir,
+      'node',
+    );
+    child = spawn(spawned.bin, spawned.fullArgs, {
       cwd: sandboxDir,
       env: sanitizedSandboxEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -520,9 +657,18 @@ export function compileOrVerifyVersion(
     }
   }
 
-  if (version.language === 'nodejs' || version.language === 'javascript') {
+  if (version.language === 'nodejs' || version.language === 'javascript' || version.language === 'typescript') {
     const srcFile = path.join(sandboxDir, 'module.mjs');
-    fs.writeFileSync(srcFile, version.sourceCode, 'utf8');
+    let jsSource = version.sourceCode;
+    if (version.language === 'typescript') {
+      try {
+        jsSource = esbuild.transformSync(version.sourceCode, { loader: 'ts', format: 'esm' }).code;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, artifactPath: null, error: `Error transpilando TypeScript: ${msg}` };
+      }
+    }
+    fs.writeFileSync(srcFile, jsSource, 'utf8');
     try {
       execFileSync('node', ['--check', srcFile], {
         env: sanitizedSandboxEnv(),
@@ -563,6 +709,47 @@ export function compileOrVerifyVersion(
     }
   }
 
+  if (version.language === 'rust') {
+    const adapters = probeLanguageAdapters();
+    if (!adapters.find((a) => a.language === 'rust')?.available) {
+      return { ok: false, artifactPath: null, error: 'Compilador rustc no instalado en este servidor.' };
+    }
+    const srcFile = path.join(sandboxDir, 'module.rs');
+    const binFile = path.join(sandboxDir, 'module_rs_bin');
+    fs.writeFileSync(srcFile, version.sourceCode, 'utf8');
+    try {
+      execFileSync('rustc', ['-O', srcFile, '-o', binFile], {
+        env: sanitizedSandboxEnv(),
+        timeout: 20000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { ok: true, artifactPath: binFile };
+    } catch (err) {
+      return { ok: false, artifactPath: null, error: `Error compilando Rust: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  if (version.language === 'go') {
+    const adapters = probeLanguageAdapters();
+    if (!adapters.find((a) => a.language === 'go')?.available) {
+      return { ok: false, artifactPath: null, error: 'Toolchain go no instalado en este servidor.' };
+    }
+    const srcFile = path.join(sandboxDir, 'module.go');
+    const binFile = path.join(sandboxDir, 'module_go_bin');
+    fs.writeFileSync(srcFile, version.sourceCode, 'utf8');
+    try {
+      execFileSync('go', ['build', '-o', binFile, srcFile], {
+        cwd: sandboxDir,
+        env: { ...sanitizedSandboxEnv(), GOCACHE: '/tmp/nova-gocache' },
+        timeout: 20000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { ok: true, artifactPath: binFile };
+    } catch (err) {
+      return { ok: false, artifactPath: null, error: `Error compilando Go: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
   return {
     ok: false,
     artifactPath: null,
@@ -576,10 +763,12 @@ function runCommandWithStdin(
   stdinData: string,
   cwd: string,
   timeoutMs = 8000,
+  kind: 'python' | 'node' | 'native' = 'native',
 ): Promise<{ stdout: string; stderr: string; wallMs: number }> {
   return new Promise((resolve, reject) => {
     const startNs = process.hrtime.bigint();
-    const child = spawn(cmd, args, {
+    const spawned = buildSandboxedSpawn(cmd, args, cwd, kind);
+    const child = spawn(spawned.bin, spawned.fullArgs, {
       cwd,
       env: sanitizedSandboxEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -664,7 +853,12 @@ export async function invokeModuleVersion(
   const sandboxDir = path.dirname(compiled.artifactPath);
   const payloadStr = JSON.stringify(input);
 
-  if (version.language === 'python' || version.language === 'nodejs' || version.language === 'javascript') {
+  if (
+    version.language === 'python' ||
+    version.language === 'nodejs' ||
+    version.language === 'javascript' ||
+    version.language === 'typescript'
+  ) {
     if (usePool) {
       const { stdout, wallMs } = await runOnPersistentWorker(
         projectId,
@@ -688,8 +882,8 @@ export async function invokeModuleVersion(
     }
 
     if (version.language === 'python') {
-      const runnerCode = `
-import json, resource, sys, time, importlib.util
+      const runnerCode = `${PYTHON_SANDBOX_PRELUDE}
+import json, time, importlib.util
 spec = importlib.util.spec_from_file_location("nova_mod", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -705,6 +899,8 @@ print(json.dumps({"output": out, "computeMs": (t1 - t0) / 1e6, "memoryKb": rss_k
         ['-c', runnerCode, compiled.artifactPath],
         payloadStr,
         sandboxDir,
+        8000,
+        'python',
       );
       const parsed = JSON.parse(stdout) as { output: unknown; computeMs: number; memoryKb: number };
       return {
@@ -734,6 +930,8 @@ console.log(JSON.stringify({ output, computeMs: Number(t1 - t0) / 1e6, memoryKb:
       ['--input-type=module', '-e', runnerCode, compiled.artifactPath],
       payloadStr,
       sandboxDir,
+      8000,
+      'node',
     );
     const parsed = JSON.parse(stdout) as { output: unknown; computeMs: number; memoryKb: number };
     return {
@@ -745,12 +943,14 @@ console.log(JSON.stringify({ output, computeMs: Number(t1 - t0) / 1e6, memoryKb:
     };
   }
 
-  if (version.language === 'cpp') {
+  if (version.language === 'cpp' || version.language === 'rust' || version.language === 'go') {
     const { stdout, wallMs } = await runCommandWithStdin(
       compiled.artifactPath,
       [],
       payloadStr,
       sandboxDir,
+      8000,
+      'native',
     );
     const parsed = JSON.parse(stdout) as Record<string, unknown>;
     const computeMs =
@@ -880,8 +1080,8 @@ export async function benchmarkModuleVersion(
   const payloadStr = JSON.stringify(sampleInput);
 
   if (version.language === 'python') {
-    const batchRunner = `
-import json, resource, sys, time, importlib.util
+    const batchRunner = `${PYTHON_SANDBOX_PRELUDE}
+import json, time, importlib.util
 spec = importlib.util.spec_from_file_location("nova_mod", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -903,12 +1103,13 @@ print(json.dumps({"latencies": latencies, "memoryKb": rss_kb}))
       payloadStr,
       sandboxDir,
       15000,
+      'python',
     );
     const parsed = JSON.parse(stdout) as { latencies: number[]; memoryKb: number };
     return summarizeLatencies(parsed.latencies, parsed.memoryKb, wallMs, iterations);
   }
 
-  if (version.language === 'nodejs' || version.language === 'javascript') {
+  if (version.language === 'nodejs' || version.language === 'javascript' || version.language === 'typescript') {
     const batchRunner = `
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -932,12 +1133,13 @@ console.log(JSON.stringify({ latencies, memoryKb: memKb }));
       payloadStr,
       sandboxDir,
       15000,
+      'node',
     );
     const parsed = JSON.parse(stdout) as { latencies: number[]; memoryKb: number };
     return summarizeLatencies(parsed.latencies, parsed.memoryKb, wallMs, iterations);
   }
 
-  if (version.language === 'cpp') {
+  if (version.language === 'cpp' || version.language === 'rust' || version.language === 'go') {
     try {
       const { stdout, wallMs } = await runCommandWithStdin(
         compiled.artifactPath,
@@ -945,6 +1147,7 @@ console.log(JSON.stringify({ latencies, memoryKb: memKb }));
         payloadStr,
         sandboxDir,
         15000,
+        'native',
       );
       const parsed = JSON.parse(stdout) as { latencies?: number[]; memoryKb?: number };
       if (Array.isArray(parsed.latencies) && parsed.latencies.length > 0) {
