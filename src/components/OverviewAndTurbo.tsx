@@ -1,10 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowRight,
   Cpu,
   Database,
+  Download,
+  ExternalLink,
   FileCode2,
+  Gauge,
   Globe,
   HardDrive,
   Play,
@@ -15,9 +18,11 @@ import {
 } from 'lucide-react';
 import type {
   AuditEntry,
+  LivePageComparison,
   NetworkProbeResult,
   ProfilerSample,
   ProjectRecord,
+  SqlBenchResult,
   SystemOverview,
   TurboLayerState,
 } from '../types.ts';
@@ -35,6 +40,40 @@ interface HttpBenchResult {
   warmWaveCacheStatuses: string[];
 }
 
+interface LoadTestResult {
+  moduleName: string;
+  totalRequests: number;
+  concurrency: number;
+  privateAuth: boolean;
+  totalWallMs: number;
+  reqPerSec: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cacheBypasses: number;
+  totalWireBytes: number;
+  errors: number;
+}
+
+interface SavingsReport {
+  measuredPairs: number;
+  cpuReductionPercent: number;
+  latencySavedMsPerReq: number;
+  throughputGainFactor: number;
+  bandwidthSavedMbPer10kVisits: number;
+  monthlyComputeHoursSavedAt10kRpm: number;
+}
+
+interface AssetDiffItem {
+  fileName: string;
+  originalContent: string;
+  optimizedContent: string;
+  originalBytes: number;
+  optimizedBytes: number;
+}
+
 interface OverviewAndTurboProps {
   mode: 'inicio' | 'turbo';
   project: ProjectRecord;
@@ -50,6 +89,7 @@ interface OverviewAndTurboProps {
   onRunHttpBench: () => Promise<HttpBenchResult | null>;
   onProbeNetwork: (url: string) => Promise<NetworkProbeResult | null>;
   onRollbackModule: (moduleId: string, reason: string) => Promise<void>;
+  onRefresh: () => Promise<void>;
 }
 
 export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
@@ -67,12 +107,39 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
   onRunHttpBench,
   onProbeNetwork,
   onRollbackModule,
+  onRefresh,
 }) => {
   const [httpBench, setHttpBench] = useState<HttpBenchResult | null>(null);
   const [probeUrl, setProbeUrl] = useState('https://example.com');
   const [lastProbe, setLastProbe] = useState<NetworkProbeResult | null>(
     overview.recentNetworkProbes[0] ?? null,
   );
+
+  // Configurable Load Simulator
+  const [loadConcurrency, setLoadConcurrency] = useState(8);
+  const [loadWaves, setLoadWaves] = useState(3);
+  const [loadPrivateAuth, setLoadPrivateAuth] = useState(false);
+  const [loadModuleId, setLoadModuleId] = useState(project.modules[0]?.id ?? '');
+  const [loadResult, setLoadResult] = useState<LoadTestResult | null>(null);
+  const [localBusy, setLocalBusy] = useState<string | null>(null);
+
+  // SQL Index Benchmark, Live Preview Comparator, Asset Diff, Cache Layers, Savings
+  const [sqlBench, setSqlBench] = useState<SqlBenchResult | null>(null);
+  const [previewCompare, setPreviewCompare] = useState<LivePageComparison | null>(null);
+  const [assetDiffs, setAssetDiffs] = useState<AssetDiffItem[]>([]);
+  const [showDiffs, setShowDiffs] = useState(false);
+  const [cacheDiag, setCacheDiag] = useState<{ dbUncachedMs: number; dbCachedMs: number } | null>(null);
+  const [savings, setSavings] = useState<SavingsReport | null>(null);
+
+  useEffect(() => {
+    setLoadModuleId(project.modules[0]?.id ?? '');
+    fetch(`/api/projects/${project.id}/savings`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) setSavings(data as SavingsReport);
+      })
+      .catch(() => undefined);
+  }, [project.id, project.modules, project.proposals, project.webReport]);
 
   const optimizedModules = project.modules.filter((m) => {
     const active = m.versions.find((v) => v.id === m.activeVersionId);
@@ -97,6 +164,87 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
   const handleProbeClick = async (target: string) => {
     const res = await onProbeNetwork(target);
     if (res) setLastProbe(res);
+  };
+
+  const runLoadSimulator = async () => {
+    setLocalBusy('load');
+    try {
+      const res = await fetch(`/api/projects/${project.id}/load-test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          moduleId: loadModuleId || project.modules[0]?.id,
+          concurrency: loadConcurrency,
+          iterations: loadWaves,
+          privateAuth: loadPrivateAuth,
+        }),
+      });
+      if (res.ok) {
+        setLoadResult((await res.json()) as LoadTestResult);
+        await onRefresh();
+      }
+    } finally {
+      setLocalBusy(null);
+    }
+  };
+
+  const runSqlBenchAction = async (action: 'measure' | 'create' | 'drop') => {
+    setLocalBusy('sql');
+    try {
+      const res = await fetch('/api/data/sql-bench', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (res.ok) setSqlBench((await res.json()) as SqlBenchResult);
+    } finally {
+      setLocalBusy(null);
+    }
+  };
+
+  const runPreviewCompare = async () => {
+    setLocalBusy('preview');
+    try {
+      const res = await fetch(`/api/projects/${project.id}/preview-compare`, { method: 'POST' });
+      if (res.ok) {
+        setPreviewCompare((await res.json()) as LivePageComparison);
+        await onRefresh();
+      }
+    } finally {
+      setLocalBusy(null);
+    }
+  };
+
+  const toggleFrontendDiff = async () => {
+    if (showDiffs) {
+      setShowDiffs(false);
+      return;
+    }
+    setLocalBusy('diff');
+    try {
+      const res = await fetch(`/api/projects/${project.id}/frontend-diff`);
+      if (res.ok) {
+        const data = (await res.json()) as { diffs: AssetDiffItem[] };
+        setAssetDiffs(data.diffs);
+        setShowDiffs(true);
+      }
+    } finally {
+      setLocalBusy(null);
+    }
+  };
+
+  const runCacheLayersDiag = async () => {
+    setLocalBusy('cache-diag');
+    try {
+      const res = await fetch(`/api/projects/${project.id}/cache/layers-diag`, { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as { dbUncachedMs: number; dbCachedMs: number };
+        setCacheDiag(data);
+        await onRefresh();
+      }
+    } finally {
+      setLocalBusy(null);
+    }
   };
 
   if (mode === 'inicio') {
@@ -386,6 +534,14 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
             <FileCode2 className="w-4 h-4 text-blue-500" />
             {busyAction === 'web-opt' ? 'Optimizando Assets...' : 'Optimizar Frontend (esbuild + Brotli)'}
           </button>
+          <a
+            href={`/api/projects/${project.id}/export`}
+            download
+            className="px-3.5 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0 flex items-center gap-2"
+          >
+            <Download className="w-4 h-4 text-emerald-500" />
+            Exportar Reporte JSON
+          </a>
         </div>
       </header>
 
@@ -468,6 +624,18 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
                 {overview.cacheStats.hitRatePercent}% · {overview.cacheStats.bypassesPrivacy} excluidas
               </span>
             </div>
+            <button
+              onClick={runCacheLayersDiag}
+              disabled={localBusy !== null}
+              className="w-full mt-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded cursor-pointer"
+            >
+              {localBusy === 'cache-diag' ? 'Midiendo 4 capas...' : 'Probar 4 Capas (HTTP/DB/Static/Compute)'}
+            </button>
+            {cacheDiag && (
+              <div className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 tabular-nums">
+                DB SQL sin caché: {cacheDiag.dbUncachedMs} ms → caché: {cacheDiag.dbCachedMs} ms
+              </div>
+            )}
           </div>
         </div>
 
@@ -663,6 +831,81 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
                   </tbody>
                 </table>
               </div>
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  onClick={runPreviewCompare}
+                  disabled={localBusy !== null}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md whitespace-nowrap cursor-pointer"
+                >
+                  {localBusy === 'preview' ? 'Midiendo HTTP...' : 'Medir Página Real (Original vs Optimizada)'}
+                </button>
+                <button
+                  onClick={toggleFrontendDiff}
+                  disabled={localBusy !== null}
+                  className="px-3 py-1.5 text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md whitespace-nowrap cursor-pointer"
+                >
+                  {showDiffs ? 'Ocultar Diff HTML/CSS/JS' : 'Ver Diff Antes/Después'}
+                </button>
+                <a
+                  href={`/preview/${project.id}/original/index.html`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-2.5 py-1.5 text-xs font-mono text-slate-600 dark:text-slate-300 hover:underline flex items-center gap-1"
+                >
+                  Original <ExternalLink className="w-3 h-3" />
+                </a>
+                <a
+                  href={`/preview/${project.id}/optimized/index.html`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-2.5 py-1.5 text-xs font-mono text-emerald-600 dark:text-emerald-400 hover:underline flex items-center gap-1"
+                >
+                  Optimizada <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+
+              {previewCompare && (
+                <div className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md grid grid-cols-3 gap-3 text-xs font-mono tabular-nums">
+                  <div>
+                    <div className="text-slate-500 font-sans">Transferencia HTTP real</div>
+                    <div className="text-slate-900 dark:text-white font-semibold">
+                      {previewCompare.originalBytes} B → {previewCompare.optimizedBytes} B
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-sans">TTFB medido</div>
+                    <div className="text-blue-600 dark:text-blue-400 font-semibold">
+                      {previewCompare.originalTtfbMs} ms → {previewCompare.optimizedTtfbMs} ms
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-sans">Ahorro en red</div>
+                    <div className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                      -{previewCompare.savingsPercent}%
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {showDiffs && assetDiffs.length > 0 && (
+                <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  {assetDiffs.map((d) => (
+                    <div key={d.fileName} className="space-y-1.5">
+                      <div className="text-xs font-mono font-medium text-slate-700 dark:text-slate-300">
+                        {d.fileName} ({d.originalBytes} B → {d.optimizedBytes} B)
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <pre className="p-2.5 text-[11px] font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded overflow-x-auto max-h-36">
+                          {d.originalContent}
+                        </pre>
+                        <pre className="p-2.5 text-[11px] font-mono bg-slate-50 dark:bg-slate-950 border border-emerald-500/40 rounded overflow-x-auto max-h-36 text-emerald-700 dark:text-emerald-300">
+                          {d.optimizedContent}
+                        </pre>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-6 text-sm text-slate-500 dark:text-slate-400">
@@ -742,6 +985,207 @@ export const OverviewAndTurbo: React.FC<OverviewAndTurboProps> = ({
               </div>
             )}
           </div>
+        </div>
+      </section>
+
+      {/* Economic & Capacity Savings + Configurable Load Simulator + NOVA DATA SQL Profiler */}
+      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        {/* Configurable HTTP Load Simulator & Privacy Cache Test */}
+        <div className="bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <Gauge className="w-4 h-4 text-blue-500" /> Simulador de Carga HTTP y Privacidad de Caché
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Envía ráfagas HTTP reales midiendo p50, p95, p99, req/s y exclusión automática con cabecera Authorization
+              </p>
+            </div>
+          </div>
+          <div className="p-5 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-500 mb-1">Módulo endpoint</label>
+                <select
+                  value={loadModuleId}
+                  onChange={(e) => setLoadModuleId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                >
+                  {project.modules.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">
+                  Concurrencia ({loadConcurrency} req/ola)
+                </label>
+                <input
+                  type="range"
+                  min={1}
+                  max={20}
+                  value={loadConcurrency}
+                  onChange={(e) => setLoadConcurrency(Number(e.target.value))}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">Olas ({loadWaves} × {loadConcurrency} = {loadWaves * loadConcurrency} req)</label>
+                <input
+                  type="range"
+                  min={1}
+                  max={8}
+                  value={loadWaves}
+                  onChange={(e) => setLoadWaves(Number(e.target.value))}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={loadPrivateAuth}
+                  onChange={(e) => setLoadPrivateAuth(e.target.checked)}
+                  className="accent-blue-600 w-4 h-4"
+                />
+                Incluir cabecera privada Authorization: Bearer (forzar BYPASS de caché)
+              </label>
+              <button
+                onClick={runLoadSimulator}
+                disabled={localBusy !== null}
+                className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md whitespace-nowrap cursor-pointer"
+              >
+                {localBusy === 'load' ? 'Ejecutando ráfaga...' : 'Lanzar Prueba de Carga'}
+              </button>
+            </div>
+
+            {loadResult && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs font-mono tabular-nums">
+                <div>
+                  <div className="text-slate-500 font-sans">Rendimiento</div>
+                  <div className="text-base font-semibold text-blue-600 dark:text-blue-400">
+                    {loadResult.reqPerSec} req/s
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-sans">p50 / p95 / p99</div>
+                  <div className="text-slate-900 dark:text-white font-semibold">
+                    {loadResult.p50Ms} / {loadResult.p95Ms} / {loadResult.p99Ms} ms
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-sans">HIT / MISS / BYPASS</div>
+                  <div className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                    {loadResult.cacheHits} / {loadResult.cacheMisses} / {loadResult.cacheBypasses}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-sans">Transferencia total</div>
+                  <div className="text-slate-900 dark:text-white font-semibold">
+                    {(loadResult.totalWireBytes / 1024).toFixed(1)} KB
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* NOVA DATA SQLite Index Profiler + Economic Savings */}
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Database className="w-4 h-4 text-emerald-500" /> NOVA DATA — Benchmark SQL Real (8,000 filas)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Mide consultas SQLite reales con EXPLAIN QUERY PLAN antes y después de crear índice compuesto
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => runSqlBenchAction('measure')}
+                  disabled={localBusy !== null}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md whitespace-nowrap cursor-pointer"
+                >
+                  {localBusy === 'sql' ? 'Midiendo...' : 'Medir SQL (×40)'}
+                </button>
+                <button
+                  onClick={() => runSqlBenchAction(sqlBench?.indexed ? 'drop' : 'create')}
+                  disabled={localBusy !== null}
+                  className="px-3 py-1.5 text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 rounded-md whitespace-nowrap cursor-pointer"
+                >
+                  {sqlBench?.indexed ? 'Quitar Índice' : 'Activar Índice'}
+                </button>
+              </div>
+            </div>
+            {sqlBench && (
+              <div className="p-5 space-y-2 text-xs font-mono tabular-nums">
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <div className="text-slate-500 font-sans">Sin Índice (SCAN)</div>
+                    <div className="text-base font-semibold text-amber-600 dark:text-amber-400">
+                      {sqlBench.withoutIndexMs} ms
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-sans">Con Índice (SEARCH)</div>
+                    <div className="text-base font-semibold text-emerald-600 dark:text-emerald-400">
+                      {sqlBench.withIndexMs} ms
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 font-sans">Aceleración Real</div>
+                    <div className="text-base font-semibold text-blue-600 dark:text-blue-400">
+                      {sqlBench.speedupFactor}× ({sqlBench.indexed ? 'Índice ON' : 'Índice OFF'})
+                    </div>
+                  </div>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+                  <div>Plan antes: {sqlBench.queryPlanBefore}</div>
+                  <div>Plan después: {sqlBench.queryPlanAfter}</div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {savings && (
+            <div className="p-5 bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg space-y-3">
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                Ahorro de Recursos y Capacidad Calculado (Base Real Medida)
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono tabular-nums">
+                <div>
+                  <div className="text-slate-500 font-sans">Reducción CPU</div>
+                  <div className="text-base font-semibold text-emerald-600 dark:text-emerald-400">
+                    -{savings.cpuReductionPercent}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-sans">Tiempo ahorrado/req</div>
+                  <div className="text-base font-semibold text-slate-900 dark:text-white">
+                    {savings.latencySavedMsPerReq} ms
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-sans">Ancho banda / 10k visitas</div>
+                  <div className="text-base font-semibold text-blue-600 dark:text-blue-400">
+                    -{savings.bandwidthSavedMbPer10kVisits} MB
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500 font-sans">Horas vCPU/mes (10k rpm)</div>
+                  <div className="text-base font-semibold text-slate-900 dark:text-white">
+                    {savings.monthlyComputeHoursSavedAt10kRpm} h
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </section>
 

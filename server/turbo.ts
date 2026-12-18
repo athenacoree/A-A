@@ -10,19 +10,24 @@ import * as esbuild from 'esbuild';
 import type {
   BenchmarkMetrics,
   CacheStats,
+  CodeSecurityFinding,
+  LanguageWeights,
   ModuleRecord,
   ModuleVersion,
   NetworkProbeResult,
   OptimizationProposal,
   ProjectRecord,
+  SqlBenchResult,
   SupportedLanguage,
   WebAssetAnalysis,
   WebOptimizationReport,
+  WorkspaceFileEntry,
 } from '../src/types.ts';
-import { addAuditLog, addSecurityEvent, db, sha256 } from './db.ts';
+import { addAuditLog, addSecurityEvent, db, defaultLanguageWeights, getProjectById, sha256 } from './db.ts';
 import {
   benchmarkModuleVersion,
   compileOrVerifyVersion,
+  generateFuzzCases,
   invokeModuleVersion,
   probeLanguageAdapters,
   validateCandidateAgainstBaseline,
@@ -507,7 +512,7 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
       const result = esbuild.transformSync(raw, {
         loader: 'js',
         minify: true,
-        treeShaking: true,
+        treeShaking: false,
       });
       optimized = result.code;
       techniques.push('Minificación esbuild', 'Eliminación de código muerto (if false)', 'Compresión Brotli/Gzip');
@@ -620,9 +625,22 @@ export function runWebOptimizer(project: ProjectRecord, apply = false): WebOptim
 
 export function scoreLanguagesForModule(
   mod: ModuleRecord,
+  weights: LanguageWeights = defaultLanguageWeights(),
 ): OptimizationProposal['languageScores'] {
   const adapters = probeLanguageAdapters();
   const byLang = new Map(adapters.map((a) => [a.language, a]));
+
+  const weightSum = Math.max(
+    1,
+    weights.speed + weights.concurrency + weights.memory + weights.compatibility + weights.maintainability,
+  );
+  const norm = {
+    speed: weights.speed / weightSum,
+    concurrency: weights.concurrency / weightSum,
+    memory: weights.memory / weightSum,
+    compatibility: weights.compatibility / weightSum,
+    maintainability: weights.maintainability / weightSum,
+  };
 
   const isCpu = mod.workloadKind === 'cpu_bound';
   const isSearch = mod.workloadKind === 'search_lookup';
@@ -700,11 +718,11 @@ export function scoreLanguagesForModule(
       const available = adapter ? adapter.available : false;
       const totalScore = Number(
         (
-          c.speed * 0.35 +
-          c.concurrency * 0.25 +
-          c.memory * 0.15 +
-          c.compatibility * 0.15 +
-          c.maintainability * 0.1
+          c.speed * norm.speed +
+          c.concurrency * norm.concurrency +
+          c.memory * norm.memory +
+          c.compatibility * norm.compatibility +
+          c.maintainability * norm.maintainability
         ).toFixed(1),
       );
       return {
@@ -736,7 +754,7 @@ export function generateDeterministicProposals(project: ProjectRecord): Optimiza
     );
     if (existingPending) continue;
 
-    const scores = scoreLanguagesForModule(mod);
+    const scores = scoreLanguagesForModule(mod, project.languageWeights);
     const bestAvailable = scores.find((s) => s.available) ?? scores[0];
     const isSearch = mod.workloadKind === 'search_lookup';
     const isSer = mod.workloadKind === 'serialization';
@@ -1236,7 +1254,18 @@ export async function prepareAndValidateProposal(
         ? ((baselineMetrics.avgMs - candidateMetrics.avgMs) / baselineMetrics.avgMs) * 100
         : 0;
 
-    if (speedupPct >= project.minImprovementPercent || candidateMetrics.avgMs < baselineMetrics.avgMs * 0.85) {
+    // Bridge Overhead Guard: avoid cross-language migrations if bridge overhead negates real compute gain
+    const isCrossLang = candVersion.language !== mod.primaryLanguage;
+    const bridgeNegatesGain =
+      isCrossLang &&
+      (baselineMetrics.avgMs < 0.45 ||
+        candidateMetrics.avgMs + candidateMetrics.bridgeOverheadMs >= baselineMetrics.avgMs * 0.95);
+
+    if (bridgeNegatesGain) {
+      finalStatus = 'rejected';
+      finalVersionStatus = 'rejected';
+      summary = `Bridge Overhead Guard: el cruce entre ${mod.primaryLanguage} y ${candVersion.language} (${candidateMetrics.bridgeOverheadMs.toFixed(2)} ms puente) no compensa frente a ${baselineMetrics.avgMs.toFixed(2)} ms originales.`;
+    } else if (speedupPct >= project.minImprovementPercent || candidateMetrics.avgMs < baselineMetrics.avgMs * 0.85) {
       finalStatus = 'validated';
       finalVersionStatus = 'validated';
       summary = `${validation.summary} Mejora real medida: ${baselineMetrics.avgMs.toFixed(2)} ms → ${candidateMetrics.avgMs.toFixed(2)} ms (${speedupPct.toFixed(1)}% más rápido).`;
@@ -1471,5 +1500,426 @@ export async function updateOriginalSourceAndWatchCompatibility(
     revalidated: true,
     autoRolledBack: true,
     message: `El cambio en el código original rompió equivalencia con ${targetOptimized.label}. NOVA revirtió automáticamente a la versión original.`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Workspace File Explorer, Frontend Diff, Security Scanner, SQL Profiler,
+//    Fuzzing Runner, Cache Layer Diagnostics, Savings & Governed Auto-Policy
+// ---------------------------------------------------------------------------
+
+function detectFileLanguage(filePath: string): string {
+  if (/\.py$/i.test(filePath)) return 'python';
+  if (/\.cpp|\.cc|\.h$/i.test(filePath)) return 'cpp';
+  if (/\.ts$/i.test(filePath)) return 'typescript';
+  if (/\.m?js$/i.test(filePath)) return 'javascript';
+  if (/\.html?$/i.test(filePath)) return 'html';
+  if (/\.css$/i.test(filePath)) return 'css';
+  if (/\.json$/i.test(filePath)) return 'json';
+  if (/\.rs$/i.test(filePath)) return 'rust';
+  if (/\.go$/i.test(filePath)) return 'go';
+  return 'text';
+}
+
+export function listWorkspaceFiles(project: ProjectRecord): WorkspaceFileEntry[] {
+  if (!fs.existsSync(project.workspacePath)) return [];
+  const entries: WorkspaceFileEntry[] = [];
+  const walk = (dir: string) => {
+    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (item.name === 'node_modules' || item.name === '.git' || item.name === '__pycache__') continue;
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(full);
+      } else {
+        const stat = fs.statSync(full);
+        if (stat.size > 512 * 1024) continue;
+        entries.push({
+          relativePath: path.relative(project.workspacePath, full).replace(/\\/g, '/'),
+          sizeBytes: stat.size,
+          language: detectFileLanguage(item.name),
+        });
+      }
+    }
+  };
+  walk(project.workspacePath);
+  return entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath)).slice(0, 120);
+}
+
+export function readWorkspaceFile(project: ProjectRecord, relativePath: string): {
+  relativePath: string;
+  language: string;
+  content: string;
+} {
+  const normalized = path.normalize(relativePath).replace(/^(\.\.(\/|\\|$))+/, '');
+  const resolvedRoot = path.resolve(project.workspacePath);
+  const resolvedTarget = path.resolve(resolvedRoot, normalized);
+  if (!resolvedTarget.startsWith(resolvedRoot + path.sep) && resolvedTarget !== resolvedRoot) {
+    throw new Error('Ruta fuera del workspace bloqueada por NOVA Shield.');
+  }
+  if (!fs.existsSync(resolvedTarget) || fs.statSync(resolvedTarget).isDirectory()) {
+    throw new Error('Archivo no encontrado en el workspace.');
+  }
+  return {
+    relativePath: path.relative(resolvedRoot, resolvedTarget).replace(/\\/g, '/'),
+    language: detectFileLanguage(resolvedTarget),
+    content: fs.readFileSync(resolvedTarget, 'utf8'),
+  };
+}
+
+export function getFrontendAssetDiff(project: ProjectRecord): Array<{
+  fileName: string;
+  originalContent: string;
+  optimizedContent: string;
+  originalBytes: number;
+  optimizedBytes: number;
+}> {
+  const publicDir = path.join(project.workspacePath, 'public');
+  const optDir = path.join(project.workspacePath, 'public-optimized');
+  if (!fs.existsSync(publicDir)) return [];
+
+  const diffs: Array<{
+    fileName: string;
+    originalContent: string;
+    optimizedContent: string;
+    originalBytes: number;
+    optimizedBytes: number;
+  }> = [];
+
+  for (const name of fs.readdirSync(publicDir)) {
+    if (!/\.(html?|css|m?js)$/i.test(name)) continue;
+    const origPath = path.join(publicDir, name);
+    if (!fs.statSync(origPath).isFile()) continue;
+    const origContent = fs.readFileSync(origPath, 'utf8');
+    const optPath = path.join(optDir, name);
+    const optContent = fs.existsSync(optPath)
+      ? fs.readFileSync(optPath, 'utf8')
+      : runWebOptimizer(project, false).assets.find((a) => a.fileName.endsWith(name))?.optimizedContent ?? '';
+    diffs.push({
+      fileName: name,
+      originalContent: origContent.slice(0, 3000),
+      optimizedContent: optContent.slice(0, 3000),
+      originalBytes: Buffer.byteLength(origContent, 'utf8'),
+      optimizedBytes: Buffer.byteLength(optContent, 'utf8'),
+    });
+  }
+  return diffs;
+}
+
+export function scanProjectSecurity(project: ProjectRecord): CodeSecurityFinding[] {
+  const files = listWorkspaceFiles(project).filter((f) => !f.relativePath.startsWith('public-optimized/'));
+  const findings: CodeSecurityFinding[] = [];
+
+  const rules: Array<{
+    regex: RegExp;
+    severity: CodeSecurityFinding['severity'];
+    rule: string;
+    recommendation: string;
+  }> = [
+    {
+      regex: /\b(eval|exec)\s*\(/,
+      severity: 'high',
+      rule: 'Ejecución dinámica insegura (eval/exec)',
+      recommendation: 'Reemplazar con mapeo explícito o parser JSON estricto sin ejecución arbitraria.',
+    },
+    {
+      regex: /(os\.system\s*\(|subprocess\.[A-Za-z_]+\([^)]*shell\s*=\s*True)/,
+      severity: 'high',
+      rule: 'Riesgo de inyección de comandos shell',
+      recommendation: 'Usar listas de argumentos explícitas sin shell=True y sanitizar entradas.',
+    },
+    {
+      regex: /pickle\.loads\s*\(/,
+      severity: 'high',
+      rule: 'Deserialización insegura con pickle',
+      recommendation: 'Migrar a JSON o esquemas validados para evitar ejecución remota.',
+    },
+    {
+      regex: /(api_key|secret|password|auth_token)\s*[:=]\s*['"][A-Za-z0-9_\-]{10,}['"]/i,
+      severity: 'high',
+      rule: 'Posible secreto o credencial expuesta en código',
+      recommendation: 'Mover secretos a variables de entorno gestionadas en servidor.',
+    },
+    {
+      regex: /(\.innerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\()/,
+      severity: 'medium',
+      rule: 'Superficie XSS por escritura directa en DOM',
+      recommendation: 'Usar textContent o enlaces seguros de React/DOM sin HTML crudo.',
+    },
+    {
+      regex: /(SELECT|INSERT|UPDATE|DELETE)\s+.+(\+|f"|%s|\$\{)/i,
+      severity: 'medium',
+      rule: 'Consulta SQL concatenada dinámicamente',
+      recommendation: 'Usar consultas SQL parametrizadas con placeholders ?.',
+    },
+    {
+      regex: /\bvar\s+[a-zA-Z_$]/,
+      severity: 'low',
+      rule: 'Declaración JavaScript heredada (var)',
+      recommendation: 'Preferir const/let para alcance léxico estricto.',
+    },
+  ];
+
+  for (const file of files) {
+    try {
+      const content = readWorkspaceFile(project, file.relativePath).content;
+      const lines = content.split('\n');
+      for (let idx = 0; idx < lines.length; idx++) {
+        const lineText = lines[idx];
+        for (const r of rules) {
+          if (r.regex.test(lineText)) {
+            findings.push({
+              id: `secf_${crypto.randomUUID().slice(0, 8)}`,
+              filePath: file.relativePath,
+              line: idx + 1,
+              severity: r.severity,
+              rule: r.rule,
+              snippet: lineText.trim().slice(0, 140),
+              recommendation: r.recommendation,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable files
+    }
+  }
+
+  addAuditLog({
+    projectId: project.id,
+    moduleId: null,
+    actor: 'NOVA SHIELD',
+    action: 'compatibility_rechecked',
+    summary: `Escaneo estático de seguridad completado: ${findings.length} hallazgos en ${files.length} archivos`,
+    details:
+      findings.length > 0
+        ? `Severidad alta: ${findings.filter((f) => f.severity === 'high').length}, media: ${findings.filter((f) => f.severity === 'medium').length}, baja: ${findings.filter((f) => f.severity === 'low').length}.`
+        : 'Sin patrones de riesgo crítico detectados en el código fuente.',
+    canRollback: false,
+  });
+
+  return findings;
+}
+
+export function runSqlIndexBenchmark(action: 'measure' | 'create' | 'drop' = 'measure'): SqlBenchResult {
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM sql_bench_items').get();
+  const rowCount = Number(countRow?.cnt ?? 0);
+
+  const indexExists = (): boolean =>
+    Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sql_bench_cat_stock'").get(),
+    );
+
+  const initiallyIndexed = indexExists();
+
+  // Measure real query plan and latency WITHOUT index
+  if (initiallyIndexed) {
+    db.exec('DROP INDEX IF EXISTS idx_sql_bench_cat_stock');
+  }
+  const planBeforeRows = db
+    .prepare('EXPLAIN QUERY PLAN SELECT COUNT(*), AVG(price) FROM sql_bench_items WHERE category = ? AND stock > ?')
+    .all('electronics', 75);
+  const queryPlanBefore = planBeforeRows.map((r) => String(r.detail || '')).join(' | ');
+
+  const stmtBefore = db.prepare(
+    'SELECT COUNT(*) AS cnt, AVG(price) AS avg_p FROM sql_bench_items WHERE category = ? AND stock > ?',
+  );
+  const t0 = process.hrtime.bigint();
+  for (let i = 0; i < 40; i++) {
+    stmtBefore.get('electronics', 75);
+  }
+  const withoutIndexMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(3));
+
+  // Create composite covering index and measure real query plan and latency WITH index
+  db.exec('CREATE INDEX IF NOT EXISTS idx_sql_bench_cat_stock ON sql_bench_items(category, stock, price)');
+  const planAfterRows = db
+    .prepare('EXPLAIN QUERY PLAN SELECT COUNT(*), AVG(price) FROM sql_bench_items WHERE category = ? AND stock > ?')
+    .all('electronics', 75);
+  const queryPlanAfter = planAfterRows.map((r) => String(r.detail || '')).join(' | ');
+
+  const stmtAfter = db.prepare(
+    'SELECT COUNT(*) AS cnt, AVG(price) AS avg_p FROM sql_bench_items WHERE category = ? AND stock > ?',
+  );
+  const t1 = process.hrtime.bigint();
+  for (let i = 0; i < 40; i++) {
+    stmtAfter.get('electronics', 75);
+  }
+  const withIndexMs = Number((Number(process.hrtime.bigint() - t1) / 1e6).toFixed(3));
+
+  // Restore or apply desired persistent index state
+  const keepIndexed = action === 'create' ? true : action === 'drop' ? false : initiallyIndexed;
+  if (!keepIndexed) {
+    db.exec('DROP INDEX IF EXISTS idx_sql_bench_cat_stock');
+  }
+
+  const speedupFactor = withIndexMs > 0 ? Number((withoutIndexMs / withIndexMs).toFixed(1)) : 1;
+
+  return {
+    rowCount,
+    indexed: keepIndexed,
+    withoutIndexMs,
+    withIndexMs,
+    speedupFactor,
+    queryPlanBefore,
+    queryPlanAfter,
+  };
+}
+
+export async function runModuleFuzzSuite(project: ProjectRecord, moduleId: string) {
+  const mod = project.modules.find((m) => m.id === moduleId);
+  if (!mod) throw new Error('Módulo no encontrado');
+  const original = mod.versions.find((v) => v.strategy === 'original') ?? mod.versions[0];
+  const candidate =
+    mod.versions.find((v) => v.id === mod.activeVersionId && v.strategy !== 'original') ??
+    mod.versions.find((v) => v.status === 'validated') ??
+    original;
+
+  const fuzzCases = generateFuzzCases(mod.contract);
+  const result = await validateCandidateAgainstBaseline(
+    project.id,
+    mod.id,
+    original,
+    candidate,
+    mod.contract,
+    fuzzCases,
+  );
+
+  addAuditLog({
+    projectId: project.id,
+    moduleId: mod.id,
+    actor: 'NOVA Contract Fuzzer',
+    action: result.passed ? 'validation_passed' : 'validation_failed',
+    summary: `Fuzzing determinista en ${mod.name} (${candidate.label}): ${result.passed ? '100% equivalente' : 'divergencia detectada'}`,
+    details: result.summary,
+    canRollback: false,
+  });
+
+  return { moduleName: mod.name, candidateLabel: candidate.label, ...result };
+}
+
+export function runMultiLayerCacheDiagnostics(project: ProjectRecord) {
+  // Populate & hit all 4 NOVA CACHE layers with real measurements
+  const tSql0 = process.hrtime.bigint();
+  const dbRows = db.prepare('SELECT category, COUNT(*) AS total FROM sql_bench_items GROUP BY category').all();
+  const dbUncachedMs = Number((Number(process.hrtime.bigint() - tSql0) / 1e6).toFixed(3));
+  novaCache.set(`db:${project.id}:category_summary`, dbRows, 'db', project.turboState.cacheTtlMs, [project.id]);
+  const tSql1 = process.hrtime.bigint();
+  novaCache.get(`db:${project.id}:category_summary`);
+  const dbCachedMs = Number((Number(process.hrtime.bigint() - tSql1) / 1e6).toFixed(3));
+
+  const webAssets = project.webReport?.assets ?? [];
+  const staticPayload = webAssets.length > 0 ? webAssets[0] : { asset: 'public/index.html', status: 'ready' };
+  novaCache.set(`static:${project.id}:index`, staticPayload, 'static', project.turboState.cacheTtlMs, [project.id]);
+  novaCache.get(`static:${project.id}:index`);
+
+  const computeMemo = { moduleCount: project.modules.length, ts: Date.now() };
+  novaCache.set(`compute:${project.id}:memo`, computeMemo, 'compute', project.turboState.cacheTtlMs, [project.id]);
+  novaCache.get(`compute:${project.id}:memo`);
+
+  return {
+    dbUncachedMs,
+    dbCachedMs,
+    stats: novaCache.stats(),
+  };
+}
+
+export function calculateProjectSavings(project: ProjectRecord) {
+  let totalBaselineMs = 0;
+  let totalOptimizedMs = 0;
+  let measuredPairs = 0;
+
+  for (const mod of project.modules) {
+    const prop = project.proposals.find(
+      (p) => p.moduleId === mod.id && p.baselineMetrics && p.candidateMetrics && p.status !== 'rejected',
+    );
+    if (prop?.baselineMetrics && prop.candidateMetrics) {
+      totalBaselineMs += prop.baselineMetrics.avgMs;
+      totalOptimizedMs += prop.candidateMetrics.avgMs;
+      measuredPairs += 1;
+    }
+  }
+
+  const latencySavedMsPerReq = Math.max(0, Number((totalBaselineMs - totalOptimizedMs).toFixed(2)));
+  const cpuReductionPercent =
+    totalBaselineMs > 0 ? Math.max(0, Number((((totalBaselineMs - totalOptimizedMs) / totalBaselineMs) * 100).toFixed(1))) : 0;
+  const throughputGainFactor =
+    totalOptimizedMs > 0 ? Number((totalBaselineMs / totalOptimizedMs).toFixed(1)) : 1;
+
+  const webSavedBytes = project.webReport
+    ? Math.max(0, project.webReport.totalOriginalBytes - project.webReport.totalOptimizedBytes)
+    : 0;
+  const bandwidthSavedMbPer10kVisits = Number(((webSavedBytes * 10000) / (1024 * 1024)).toFixed(2));
+  // Based on 10,000 requests/min * latencySavedMsPerReq converted to CPU-hours per month
+  const monthlyComputeHoursSavedAt10kRpm = Number(
+    (((latencySavedMsPerReq / 1000) * 10000 * 60 * 24 * 30) / 3600).toFixed(1),
+  );
+
+  return {
+    measuredPairs,
+    cpuReductionPercent,
+    latencySavedMsPerReq,
+    throughputGainFactor,
+    bandwidthSavedMbPer10kVisits,
+    monthlyComputeHoursSavedAt10kRpm,
+  };
+}
+
+export async function runAutonomousPolicyCycle(projectId: string) {
+  let project = getProjectById(projectId);
+  if (!project) throw new Error('Proyecto no encontrado');
+
+  const generated = generateDeterministicProposals(project);
+  project = getProjectById(projectId)!;
+
+  const pendingIds = project.proposals.filter((p) => p.status === 'pending').map((p) => p.id);
+  const batchRes = pendingIds.length > 0 ? await runParallelBatchOptimization(project, pendingIds) : { waves: [], results: [] };
+
+  project = getProjectById(projectId)!;
+  const promotedModules: string[] = [];
+
+  for (const prop of project.proposals) {
+    if (prop.status === 'validated' && prop.candidateVersionId && prop.baselineMetrics && prop.candidateMetrics) {
+      const mod = project.modules.find((m) => m.id === prop.moduleId);
+      const orig = mod?.versions.find((v) => v.strategy === 'original') ?? mod?.versions[0];
+      if (!mod || !orig) continue;
+
+      const gainPct =
+        prop.baselineMetrics.avgMs > 0
+          ? ((prop.baselineMetrics.avgMs - prop.candidateMetrics.avgMs) / prop.baselineMetrics.avgMs) * 100
+          : 0;
+
+      if (gainPct >= project.minImprovementPercent) {
+        db.prepare(`
+          UPDATE modules SET active_version_id = ?, canary_version_id = NULL, canary_percent = 0, compatibility_state = 'synced'
+          WHERE id = ?
+        `).run(prop.candidateVersionId, mod.id);
+        db.prepare('UPDATE module_versions SET status = ?, traffic_percent = 0 WHERE module_id = ?').run('validated', mod.id);
+        db.prepare('UPDATE module_versions SET status = ?, traffic_percent = 100 WHERE id = ?').run(
+          'active',
+          prop.candidateVersionId,
+        );
+        db.prepare('UPDATE proposals SET status = ? WHERE id = ?').run('active', prop.id);
+        novaCache.invalidateByTag(mod.id);
+        promotedModules.push(mod.name);
+      }
+    }
+  }
+
+  const webReport = runWebOptimizer(getProjectById(projectId)!, true);
+
+  addAuditLog({
+    projectId,
+    moduleId: null,
+    actor: 'NOVA Policy Auto',
+    action: 'version_promoted',
+    summary: `Ciclo autónomo completado: ${promotedModules.length} módulos promovidos · Frontend -${webReport.totalSavingsPercent}%`,
+    details: `Propuestas nuevas: ${generated.length}, validadas en lote: ${batchRes.results.filter((r) => r.status === 'validated').length}, promovidas bajo política >=${project.minImprovementPercent}%: ${promotedModules.join(', ') || 'ninguna'}.`,
+    canRollback: promotedModules.length > 0,
+  });
+
+  return {
+    generatedCount: generated.length,
+    validatedCount: batchRes.results.filter((r) => r.status === 'validated').length,
+    promotedModules,
+    webSavingsPercent: webReport.totalSavingsPercent,
   };
 }

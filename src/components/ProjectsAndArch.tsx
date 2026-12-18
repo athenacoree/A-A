@@ -1,13 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  FileText,
+  FolderOpen,
   FolderUp,
   GitBranch,
   Play,
   RefreshCw,
   Save,
+  ShieldAlert,
+  Trash2,
   Upload,
 } from 'lucide-react';
-import type { ProjectRecord } from '../types.ts';
+import type { ProjectRecord, WorkspaceFileEntry } from '../types.ts';
 
 interface ProjectsAndArchProps {
   mode: 'proyectos' | 'arquitectura';
@@ -23,11 +27,12 @@ interface ProjectsAndArchProps {
     localPath?: string;
     files?: Array<{ relativePath: string; content: string }>;
   }) => Promise<void>;
+  onDeleteProject: (projectId: string) => Promise<void>;
   onUpdateSourceAndWatch: (moduleId: string, sourceCode: string) => Promise<{
     message: string;
     autoRolledBack: boolean;
   } | null>;
-  onInvokeLiveModule: (moduleId: string) => Promise<Record<string, unknown> | null>;
+  onInvokeLiveModule: (moduleId: string, invalidPayload?: boolean) => Promise<Record<string, unknown> | null>;
 }
 
 export const ProjectsAndArch: React.FC<ProjectsAndArchProps> = ({
@@ -37,6 +42,7 @@ export const ProjectsAndArch: React.FC<ProjectsAndArchProps> = ({
   busyAction,
   onSelectProject,
   onImportProject,
+  onDeleteProject,
   onUpdateSourceAndWatch,
   onInvokeLiveModule,
 }) => {
@@ -68,6 +74,28 @@ def compute(payload):
   const [sourceDraft, setSourceDraft] = useState<string>(originalVer?.sourceCode ?? '');
   const [watchMessage, setWatchMessage] = useState<string | null>(null);
   const [liveOutput, setLiveOutput] = useState<Record<string, unknown> | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [wsFiles, setWsFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [openedFile, setOpenedFile] = useState<{ relativePath: string; language: string; content: string } | null>(null);
+
+  useEffect(() => {
+    fetch(`/api/projects/${activeProject.id}/files`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.files) setWsFiles(d.files as WorkspaceFileEntry[]);
+        setOpenedFile(null);
+      })
+      .catch(() => undefined);
+  }, [activeProject.id, activeProject.updatedAt]);
+
+  const handleOpenWorkspaceFile = async (relPath: string) => {
+    const res = await fetch(
+      `/api/projects/${activeProject.id}/files/content?path=${encodeURIComponent(relPath)}`,
+    );
+    if (res.ok) {
+      setOpenedFile((await res.json()) as { relativePath: string; language: string; content: string });
+    }
+  };
 
   const handleSelectEditModule = (modId: string) => {
     setEditingModId(modId);
@@ -184,16 +212,47 @@ def compute(payload):
                           {p.description}
                         </p>
                       </div>
-                      <button
-                        onClick={() => onSelectProject(p.id)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
-                          isSelected
-                            ? 'bg-blue-600 text-white'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
-                        }`}
-                      >
-                        {isSelected ? 'Proyecto Activo' : 'Seleccionar'}
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          onClick={() => onSelectProject(p.id)}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
+                            isSelected
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          {isSelected ? 'Proyecto Activo' : 'Seleccionar'}
+                        </button>
+                        {p.id !== 'py-commerce-engine' && (
+                          confirmDeleteId === p.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => {
+                                  setConfirmDeleteId(null);
+                                  void onDeleteProject(p.id);
+                                }}
+                                className="px-2.5 py-1.5 text-xs font-medium bg-red-600 text-white rounded-md cursor-pointer"
+                              >
+                                Confirmar
+                              </button>
+                              <button
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1.5 text-xs text-slate-500 cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmDeleteId(p.id)}
+                              title="Eliminar proyecto"
+                              className="p-1.5 text-slate-400 hover:text-red-500 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
@@ -399,6 +458,58 @@ def compute(payload):
             )}
           </section>
         )}
+
+        {/* Workspace File Explorer */}
+        <section className="bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <FolderOpen className="w-4 h-4 text-blue-500" /> Explorador Real de Archivos del Workspace ({wsFiles.length})
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+                {activeProject.workspacePath}
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+            <div className="max-h-72 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800">
+              {wsFiles.map((f) => (
+                <button
+                  key={f.relativePath}
+                  onClick={() => void handleOpenWorkspaceFile(f.relativePath)}
+                  className={`w-full px-4 py-2.5 text-left text-xs flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer ${
+                    openedFile?.relativePath === f.relativePath ? 'bg-blue-50/70 dark:bg-blue-950/30 font-medium' : ''
+                  }`}
+                >
+                  <span className="font-mono truncate flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
+                    <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    {f.relativePath}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                    {f.sizeBytes} B
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="lg:col-span-2 p-4 bg-slate-50 dark:bg-slate-950/70">
+              {openedFile ? (
+                <div className="space-y-2">
+                  <div className="text-xs font-mono text-slate-500 flex items-center justify-between">
+                    <span>{openedFile.relativePath}</span>
+                    <span>{openedFile.language}</span>
+                  </div>
+                  <pre className="text-xs font-mono overflow-x-auto max-h-60 text-slate-800 dark:text-slate-200">
+                    {openedFile.content}
+                  </pre>
+                </div>
+              ) : (
+                <div className="h-full flex items-center justify-center text-xs text-slate-500 py-10">
+                  Selecciona un archivo de la lista para inspeccionar su contenido real en disco.
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
       </div>
     );
   }
@@ -461,19 +572,34 @@ def compute(payload):
                       Canary {mod.canaryPercent}% → {canaryVer.label}
                     </div>
                   )}
+                  <div className="text-emerald-600 dark:text-emerald-400">
+                    Circuit Breaker: Activo · Bridge Guard: Habilitado
+                  </div>
                 </div>
               </div>
 
-              <button
-                onClick={async () => {
-                  const res = await onInvokeLiveModule(mod.id);
-                  if (res) setLiveOutput({ module: mod.name, ...res });
-                }}
-                disabled={busyAction !== null}
-                className="w-full px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5 text-blue-500" /> Invocar vía NOVA Bridge
-              </button>
+              <div className="space-y-2">
+                <button
+                  onClick={async () => {
+                    const res = await onInvokeLiveModule(mod.id, false);
+                    if (res) setLiveOutput({ module: mod.name, ...res });
+                  }}
+                  disabled={busyAction !== null}
+                  className="w-full px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 text-blue-500" /> Invocar vía NOVA Bridge
+                </button>
+                <button
+                  onClick={async () => {
+                    const res = await onInvokeLiveModule(mod.id, true);
+                    if (res) setLiveOutput({ module: mod.name, pruebaSchemaInvalido: true, ...res });
+                  }}
+                  disabled={busyAction !== null}
+                  className="w-full px-3 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-400 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" /> Probar Validación Estricta (Payload Inválido)
+                </button>
+              </div>
             </div>
           );
         })}

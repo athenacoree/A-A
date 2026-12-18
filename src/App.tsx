@@ -22,6 +22,9 @@ import { ProfilerAndOptimize } from './components/ProfilerAndOptimize.tsx';
 import { ProjectsAndArch } from './components/ProjectsAndArch.tsx';
 import type {
   AuditEntry,
+  CodeSecurityFinding,
+  ConsoleCommandResult,
+  LanguageWeights,
   NetworkProbeResult,
   OptimizationProposal,
   ProfilerSample,
@@ -298,6 +301,57 @@ export default function App() {
     );
   };
 
+  const handleUpdateWeights = async (weights: Partial<LanguageWeights>) => {
+    if (!activeProject) return;
+    await runAction(
+      'weights',
+      async () => {
+        const res = await fetch(`/api/projects/${activeProject.id}/weights`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(weights),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error actualizando pesos de lenguaje');
+        await refreshData(activeProject.id);
+      },
+      'Pesos de selección automática de lenguaje actualizados.',
+    );
+  };
+
+  const handleRunPolicyCycle = async () => {
+    if (!activeProject) return;
+    await runAction('policy-cycle', async () => {
+      const res = await fetch(`/api/projects/${activeProject.id}/policy-cycle`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error ejecutando ciclo autónomo');
+      await refreshData(activeProject.id);
+      const s = data.summary as { promotedModules: string[]; webSavingsPercent: number };
+      setNotice({
+        kind: 'ok',
+        text: `Ciclo autónomo completado: ${s.promotedModules.length} módulo(s) promovidos, Frontend -${s.webSavingsPercent}%.`,
+      });
+    });
+  };
+
+  const handleRunFuzz = async (moduleId: string) => {
+    if (!activeProject) return null;
+    return runAction(`fuzz:${moduleId}`, async () => {
+      const res = await fetch(`/api/projects/${activeProject.id}/modules/${moduleId}/fuzz`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error ejecutando fuzzing');
+      await refreshData(activeProject.id);
+      return data as {
+        moduleName: string;
+        candidateLabel: string;
+        passed: boolean;
+        summary: string;
+      };
+    });
+  };
+
   const handleToggleDependency = async (depId: string) => {
     if (!activeProject) return;
     await runAction(
@@ -391,6 +445,19 @@ export default function App() {
     );
   };
 
+  const handleDeleteProject = async (projectId: string) => {
+    await runAction(
+      `del:${projectId}`,
+      async () => {
+        const res = await fetch(`/api/projects/${projectId}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'No se pudo eliminar el proyecto');
+        await refreshData('py-commerce-engine');
+      },
+      'Proyecto eliminado del registro y del disco local.',
+    );
+  };
+
   const handleUpdateSourceAndWatch = async (moduleId: string, sourceCode: string) => {
     if (!activeProject) return null;
     return runAction('watch', async () => {
@@ -409,16 +476,50 @@ export default function App() {
     });
   };
 
-  const handleInvokeLiveModule = async (moduleId: string) => {
+  const handleInvokeLiveModule = async (moduleId: string, invalidPayload = false) => {
     if (!activeProject) return null;
     return runAction(`invoke:${moduleId}`, async () => {
+      const mod = activeProject.modules.find((m) => m.id === moduleId);
+      const firstInput = mod?.contract.inputs[0];
+      const badBody = firstInput
+        ? { [firstInput.name]: firstInput.type === 'string' ? 12345 : 'PAYLOAD_TIPO_INVALIDO' }
+        : { malformed: true };
       const res = await fetch(`/api/projects/${activeProject.id}/invoke/${moduleId}`, {
-        method: 'GET',
+        method: invalidPayload ? 'POST' : 'GET',
+        headers: invalidPayload ? { 'Content-Type': 'application/json' } : undefined,
+        body: invalidPayload ? JSON.stringify(badBody) : undefined,
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error invocando módulo');
       await refreshData(activeProject.id);
-      return data as Record<string, unknown>;
+      if (!res.ok && !invalidPayload) throw new Error(data.error || 'Error invocando módulo');
+      return { statusCode: res.status, ...data } as Record<string, unknown>;
+    });
+  };
+
+  const handleRunSecurityScan = async (): Promise<CodeSecurityFinding[] | null> => {
+    if (!activeProject) return null;
+    return runAction('sec-scan', async () => {
+      const res = await fetch(`/api/projects/${activeProject.id}/security/scan`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error escaneando seguridad');
+      await refreshData(activeProject.id);
+      return data.findings as CodeSecurityFinding[];
+    });
+  };
+
+  const handleExecConsole = async (command: string): Promise<ConsoleCommandResult | null> => {
+    return runAction('console', async () => {
+      const res = await fetch('/api/console/exec', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: activeProject?.id, command }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error en consola');
+      await refreshData(activeProject?.id);
+      return data as ConsoleCommandResult;
     });
   };
 
@@ -494,10 +595,15 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-          {activeProject.turboState.aiOptionalEnabled
-            ? 'Modo: Determinista + IA Opcional'
-            : 'Modo: 100% Determinista'}
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-1">
+          <div>
+            {activeProject.turboState.aiOptionalEnabled
+              ? 'Modo: Determinista + IA Opcional'
+              : 'Modo: 100% Determinista'}
+          </div>
+          <div className="font-mono tabular-nums text-[11px]">
+            Workers calientes: {overview.capabilities.workerPoolActiveCount}
+          </div>
         </div>
       </aside>
 
@@ -576,6 +682,7 @@ export default function App() {
               onRunHttpBench={handleRunHttpBench}
               onProbeNetwork={handleProbeNetwork}
               onRollbackModule={handleRollbackModule}
+              onRefresh={() => refreshData(activeProject.id)}
             />
           )}
 
@@ -587,6 +694,7 @@ export default function App() {
               busyAction={busyAction}
               onSelectProject={(id) => void refreshData(id)}
               onImportProject={handleImportProject}
+              onDeleteProject={handleDeleteProject}
               onUpdateSourceAndWatch={handleUpdateSourceAndWatch}
               onInvokeLiveModule={handleInvokeLiveModule}
             />
@@ -604,6 +712,9 @@ export default function App() {
               onPrepareProposal={handlePrepareProposal}
               onRunBatch={handleRunBatch}
               onToggleDependency={handleToggleDependency}
+              onUpdateWeights={handleUpdateWeights}
+              onRunPolicyCycle={handleRunPolicyCycle}
+              onRunFuzz={handleRunFuzz}
               onOpenComparator={(propId) => {
                 setSelectedProposalId(propId);
                 setView('comparador');
@@ -619,12 +730,15 @@ export default function App() {
               mode={view}
               project={activeProject}
               overview={overview}
+              samples={samples}
               auditLogs={auditLogs}
               selectedProposalId={selectedProposalId}
               busyAction={busyAction}
               onSelectProposalId={setSelectedProposalId}
               onDeployModule={handleDeployModule}
               onRollbackModule={handleRollbackModule}
+              onRunSecurityScan={handleRunSecurityScan}
+              onExecConsole={handleExecConsole}
             />
           )}
         </main>

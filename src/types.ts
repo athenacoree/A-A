@@ -221,6 +221,7 @@ export interface ProjectRecord {
   latencyThresholdMs: number;
   minImprovementPercent: number;
   turboState: TurboLayerState;
+  languageWeights: LanguageWeights;
   createdAt: string;
   updatedAt: string;
   modules: ModuleRecord[];
@@ -329,8 +330,61 @@ export interface SystemOverview {
     sqlite: boolean;
     geminiConfigured: boolean;
     sandboxIsolation: string;
+    workerPoolActiveCount: number;
   };
   cacheStats: CacheStats;
   securityEvents: SecurityEvent[];
   recentNetworkProbes: NetworkProbeResult[];
 }
+
+export interface LanguageWeights {
+  speed: number;
+  concurrency: number;
+  memory: number;
+  compatibility: number;
+  maintainability: number;
+}
+
+export interface WorkspaceFileEntry {
+  relativePath: string;
+  sizeBytes: number;
+  language: string;
+}
+
+export interface CodeSecurityFinding {
+  id: string;
+  filePath: string;
+  line: number;
+  severity: 'high' | 'medium' | 'low';
+  rule: string;
+  snippet: string;
+  recommendation: string;
+}
+
+export interface SqlBenchResult {
+  rowCount: number;
+  indexed: boolean;
+  withoutIndexMs: number;
+  withIndexMs: number;
+  speedupFactor: number;
+  queryPlanBefore: string;
+  queryPlanAfter: string;
+}
+
+export interface LivePageComparison {
+  originalUrl: string;
+  optimizedUrl: string;
+  originalBytes: number;
+  optimizedBytes: number;
+  originalTtfbMs: number;
+  optimizedTtfbMs: number;
+  savingsPercent: number;
+}
+
+export interface ConsoleCommandResult {
+  command: string;
+  ok: boolean;
+  output: string;
+  executedAt: string;
+}
+

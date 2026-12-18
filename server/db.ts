@@ -13,6 +13,7 @@ import type {
   SecurityEvent,
   TurboLayerState,
   WebOptimizationReport,
+  LanguageWeights,
 } from '../src/types.ts';
 
 export const NOVA_DATA_DIR = path.resolve(process.cwd(), '.nova-data');
@@ -42,9 +43,18 @@ db.exec(`
     latency_threshold_ms REAL NOT NULL DEFAULT 35,
     min_improvement_percent REAL NOT NULL DEFAULT 25,
     turbo_state TEXT NOT NULL,
+    language_weights TEXT,
     web_report TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sql_bench_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sku TEXT NOT NULL,
+    category TEXT NOT NULL,
+    stock INTEGER NOT NULL,
+    price REAL NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS modules (
@@ -188,6 +198,73 @@ export function defaultTurboState(): TurboLayerState {
   };
 }
 
+export function defaultLanguageWeights(): LanguageWeights {
+  return {
+    speed: 35,
+    concurrency: 25,
+    memory: 15,
+    compatibility: 15,
+    maintainability: 10,
+  };
+}
+
+// Ensure older local DB files get the language_weights column safely
+try {
+  db.exec('ALTER TABLE projects ADD COLUMN language_weights TEXT');
+} catch {
+  // Column already exists
+}
+
+export function getLanguageWeights(projectId: string): LanguageWeights {
+  const row = db.prepare('SELECT language_weights FROM projects WHERE id = ?').get(projectId);
+  if (row && row.language_weights) {
+    try {
+      return { ...defaultLanguageWeights(), ...JSON.parse(String(row.language_weights)) };
+    } catch {
+      return defaultLanguageWeights();
+    }
+  }
+  return defaultLanguageWeights();
+}
+
+export function seedSqlBenchItems(): void {
+  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM sql_bench_items').get();
+  if (countRow && Number(countRow.cnt) >= 8000) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const insert = db.prepare(
+      'INSERT INTO sql_bench_items (sku, category, stock, price) VALUES (?, ?, ?, ?)',
+    );
+    const categories = ['electronics', 'apparel', 'home', 'books', 'sports', 'office'];
+    for (let i = 0; i < 8000; i++) {
+      insert.run(
+        `SKU-${10000 + i}`,
+        categories[i % categories.length],
+        (i * 7) % 120,
+        Number((9.5 + (i % 90) * 1.35).toFixed(2)),
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function deleteProjectById(projectId: string): boolean {
+  if (projectId === 'py-commerce-engine') {
+    throw new Error('El proyecto de referencia base no se puede eliminar; puedes reiniciarlo o importar otros.');
+  }
+  const existing = db.prepare('SELECT workspace_path FROM projects WHERE id = ?').get(projectId);
+  if (!existing) return false;
+  db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+  const wsPath = path.join(WORKSPACES_DIR, projectId);
+  const sbPath = path.join(SANDBOXES_DIR, projectId);
+  if (fs.existsSync(wsPath)) fs.rmSync(wsPath, { recursive: true, force: true });
+  if (fs.existsSync(sbPath)) fs.rmSync(sbPath, { recursive: true, force: true });
+  return true;
+}
+
 export function addAuditLog(entry: Omit<AuditEntry, 'id' | 'createdAt'>): AuditEntry {
   const full: AuditEntry = {
     ...entry,
@@ -260,6 +337,7 @@ export function recordProfilerSample(sample: Omit<ProfilerSample, 'id' | 'create
 }
 
 export function seedReferenceProject(): void {
+  seedSqlBenchItems();
   const existing = db.prepare('SELECT id FROM projects WHERE id = ?').get('py-commerce-engine');
   if (existing) return;
 
@@ -821,6 +899,9 @@ function hydrateProject(row: Record<string, unknown>): ProjectRecord {
     latencyThresholdMs: Number(row.latency_threshold_ms),
     minImprovementPercent: Number(row.min_improvement_percent),
     turboState: JSON.parse(String(row.turbo_state)) as TurboLayerState,
+    languageWeights: row.language_weights
+      ? { ...defaultLanguageWeights(), ...JSON.parse(String(row.language_weights)) }
+      : defaultLanguageWeights(),
     webReport: row.web_report ? (JSON.parse(String(row.web_report)) as WebOptimizationReport) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

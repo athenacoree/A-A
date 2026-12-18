@@ -5,15 +5,26 @@ import {
   History,
   Rocket,
   RotateCcw,
+  Search,
   Shield,
+  ShieldAlert,
+  Terminal,
   XCircle,
 } from 'lucide-react';
-import type { AuditEntry, ProjectRecord, SystemOverview } from '../types.ts';
+import type {
+  AuditEntry,
+  CodeSecurityFinding,
+  ConsoleCommandResult,
+  ProfilerSample,
+  ProjectRecord,
+  SystemOverview,
+} from '../types.ts';
 
 interface CompareDeployHistoryProps {
   mode: 'comparador' | 'despliegues' | 'historial' | 'seguridad';
   project: ProjectRecord;
   overview: SystemOverview;
+  samples: ProfilerSample[];
   auditLogs: AuditEntry[];
   selectedProposalId: string | null;
   busyAction: string | null;
@@ -25,20 +36,39 @@ interface CompareDeployHistoryProps {
     canaryPercent?: number,
   ) => Promise<{ shadowResult?: { passed: boolean; summary: string } } | null>;
   onRollbackModule: (moduleId: string, reason: string) => Promise<void>;
+  onRunSecurityScan: () => Promise<CodeSecurityFinding[] | null>;
+  onExecConsole: (command: string) => Promise<ConsoleCommandResult | null>;
 }
 
 export const CompareDeployHistory: React.FC<CompareDeployHistoryProps> = ({
   mode,
   project,
   overview,
+  samples,
   auditLogs,
   selectedProposalId,
   busyAction,
   onSelectProposalId,
   onDeployModule,
   onRollbackModule,
+  onRunSecurityScan,
+  onExecConsole,
 }) => {
   const [shadowMsg, setShadowMsg] = useState<string | null>(null);
+  const [auditQuery, setAuditQuery] = useState('');
+  const [auditActionFilter, setAuditActionFilter] = useState('all');
+  const [securityFindings, setSecurityFindings] = useState<CodeSecurityFinding[] | null>(null);
+  const [consoleInput, setConsoleInput] = useState('status');
+  const [consoleHistory, setConsoleHistory] = useState<ConsoleCommandResult[]>([]);
+
+  const runConsole = async (cmd: string) => {
+    const trimmed = cmd.trim();
+    if (!trimmed) return;
+    const res = await onExecConsole(trimmed);
+    if (res) {
+      setConsoleHistory((prev) => [res, ...prev].slice(0, 10));
+    }
+  };
 
   if (mode === 'comparador') {
     const preparedProposals = project.proposals.filter((p) => p.candidateVersionId !== null);
@@ -348,39 +378,127 @@ export const CompareDeployHistory: React.FC<CompareDeployHistoryProps> = ({
   }
 
   if (mode === 'historial') {
+    const filteredLogs = auditLogs.filter((log) => {
+      const matchesAction = auditActionFilter === 'all' || log.action === auditActionFilter;
+      const q = auditQuery.trim().toLowerCase();
+      const matchesQuery =
+        !q ||
+        log.summary.toLowerCase().includes(q) ||
+        log.details.toLowerCase().includes(q) ||
+        log.actor.toLowerCase().includes(q);
+      return matchesAction && matchesQuery;
+    });
+
+    const timelineSamples = [...samples].slice(0, 24).reverse();
+    const maxSampleMs = Math.max(1, ...timelineSamples.map((s) => s.totalMs));
+
     return (
       <div className="space-y-8">
         <header className="pb-6 border-b border-slate-200 dark:border-slate-800">
           <h1 className="text-2xl font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-            <History className="w-5 h-5 text-blue-500" /> Historial Inmutable y Auditoría de Cambios
+            <History className="w-5 h-5 text-blue-500" /> Historial Inmutable y Línea Temporal de Rendimiento
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-            Registro completo de importaciones, compilaciones, pruebas, aprobaciones, revalidaciones de compatibilidad y reversiones.
+            Registro completo filtrable de compilaciones, pruebas, aprobaciones, revalidaciones de compatibilidad y tendencia histórica medida.
           </p>
         </header>
 
+        {/* Historical Telemetry SVG Timeline */}
+        {timelineSamples.length > 0 && (
+          <section className="p-5 bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-900 dark:text-white text-sm">
+                Tendencia Histórica de Latencia Total Medida ({timelineSamples.length} últimas ejecuciones)
+              </span>
+              <span className="font-mono text-slate-500">Máx: {maxSampleMs.toFixed(2)} ms</span>
+            </div>
+            <svg viewBox="0 0 640 120" className="w-full h-28">
+              {timelineSamples.map((s, idx) => {
+                const barW = Math.max(8, Math.floor(600 / timelineSamples.length) - 4);
+                const x = 10 + idx * (barW + 4);
+                const h = Math.max(4, Math.round((s.totalMs / maxSampleMs) * 86));
+                const y = 96 - h;
+                return (
+                  <rect
+                    key={s.id}
+                    x={x}
+                    y={y}
+                    width={barW}
+                    height={h}
+                    rx="2"
+                    className={
+                      s.cacheStatus === 'HIT'
+                        ? 'fill-emerald-500'
+                        : s.language === 'cpp'
+                          ? 'fill-blue-500'
+                          : 'fill-amber-500'
+                    }
+                  >
+                    <title>{`${s.moduleId} (${s.language}): ${s.totalMs} ms`}</title>
+                  </rect>
+                );
+              })}
+              <line x1="10" y1="98" x2="630" y2="98" className="stroke-slate-300 dark:stroke-slate-700" strokeWidth="1" />
+            </svg>
+          </section>
+        )}
+
+        {/* Search & Filter Strip */}
+        <section className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={auditQuery}
+              onChange={(e) => setAuditQuery(e.target.value)}
+              placeholder="Buscar por módulo, actor, resumen o detalle..."
+              className="w-full pl-9 pr-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg"
+            />
+          </div>
+          <select
+            value={auditActionFilter}
+            onChange={(e) => setAuditActionFilter(e.target.value)}
+            className="px-3 py-2 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg"
+          >
+            <option value="all">Todas las acciones ({auditLogs.length})</option>
+            <option value="profile_run">Perfilado</option>
+            <option value="proposal_generated">Propuestas</option>
+            <option value="validation_passed">Validaciones OK</option>
+            <option value="validation_failed">Rechazos Validator</option>
+            <option value="version_promoted">Promociones</option>
+            <option value="rollback_executed">Rollbacks</option>
+            <option value="web_optimized">Web Optimizer</option>
+          </select>
+        </section>
+
         <section className="bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {auditLogs.map((log) => (
-              <div key={log.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                    {new Date(log.createdAt).toLocaleString('es-ES')} · {log.actor} · {log.action}
-                  </div>
-                  <div className="text-sm font-medium text-slate-900 dark:text-white">{log.summary}</div>
-                  <div className="text-xs text-slate-600 dark:text-slate-300">{log.details}</div>
-                </div>
-                {log.canRollback && log.moduleId && (
-                  <button
-                    onClick={() => onRollbackModule(log.moduleId!, `Restauración desde evento ${log.id}`)}
-                    disabled={busyAction !== null}
-                    className="px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 border border-amber-300 dark:border-amber-800 rounded-md whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" /> Restaurar
-                  </button>
-                )}
+            {filteredLogs.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                No hay eventos que coincidan con el filtro aplicado.
               </div>
-            ))}
+            ) : (
+              filteredLogs.map((log) => (
+                <div key={log.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                      {new Date(log.createdAt).toLocaleString('es-ES')} · {log.actor} · {log.action}
+                    </div>
+                    <div className="text-sm font-medium text-slate-900 dark:text-white">{log.summary}</div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">{log.details}</div>
+                  </div>
+                  {log.canRollback && log.moduleId && (
+                    <button
+                      onClick={() => onRollbackModule(log.moduleId!, `Restauración desde evento ${log.id}`)}
+                      disabled={busyAction !== null}
+                      className="px-3 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 border border-amber-300 dark:border-amber-800 rounded-md whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> Restaurar
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </section>
       </div>
@@ -474,6 +592,132 @@ export const CompareDeployHistory: React.FC<CompareDeployHistoryProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      </section>
+
+      {/* Static Code Security & Secret Scanner */}
+      <section className="bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-500" /> Escáner Estático de Código y Secretos (NOVA SHIELD)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Analiza todos los archivos reales del workspace buscando eval/exec, shell=True, XSS, SQL dinámico o secretos expuestos
+            </p>
+          </div>
+          <button
+            onClick={async () => {
+              const res = await onRunSecurityScan();
+              if (res) setSecurityFindings(res);
+            }}
+            disabled={busyAction !== null}
+            className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md whitespace-nowrap cursor-pointer"
+          >
+            {busyAction === 'sec-scan' ? 'Escaneando...' : 'Escanear Código y Secretos'}
+          </button>
+        </div>
+        {securityFindings !== null && (
+          <div className="overflow-x-auto">
+            {securityFindings.length === 0 ? (
+              <div className="p-5 text-xs text-emerald-600 dark:text-emerald-400">
+                Escaneo limpio: 0 hallazgos de riesgo detectados en el workspace.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <th className="py-2.5 px-5">Archivo : Línea</th>
+                    <th className="py-2.5 px-3">Severidad</th>
+                    <th className="py-2.5 px-3">Regla</th>
+                    <th className="py-2.5 px-5">Recomendación</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {securityFindings.map((f) => (
+                    <tr key={f.id}>
+                      <td className="py-2.5 px-5 font-mono text-slate-800 dark:text-slate-200">
+                        <div>{f.filePath}:{f.line}</div>
+                        <div className="text-[11px] text-slate-500 truncate max-w-xs">{f.snippet}</div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-semibold uppercase">
+                        <span className={f.severity === 'high' ? 'text-red-500' : f.severity === 'medium' ? 'text-amber-500' : 'text-slate-500'}>
+                          {f.severity}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">{f.rule}</td>
+                      <td className="py-2.5 px-5 text-slate-600 dark:text-slate-400">{f.recommendation}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Integrated NOVA CONSOLE Terminal */}
+      <section className="bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-blue-500" /> NOVA CONSOLE — Terminal Operativa Real
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Ejecuta diagnósticos, benchmarks SQL, escaneos o rollbacks reales directamente desde consola
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {['help', 'status', 'check', 'profile', 'sql-bench', 'scan'].map((cmd) => (
+              <button
+                key={cmd}
+                onClick={() => void runConsole(cmd)}
+                disabled={busyAction !== null}
+                className="px-2.5 py-1 text-[11px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 rounded cursor-pointer"
+              >
+                {cmd}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="p-5 space-y-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runConsole(consoleInput);
+            }}
+            className="flex gap-2"
+          >
+            <input
+              type="text"
+              value={consoleInput}
+              onChange={(e) => setConsoleInput(e.target.value)}
+              placeholder="Escribe un comando (help, status, profile, sql-bench, scan, rollback <modulo>)"
+              className="flex-1 px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+            />
+            <button
+              type="submit"
+              disabled={busyAction !== null}
+              className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md cursor-pointer"
+            >
+              Ejecutar
+            </button>
+          </form>
+          {consoleHistory.length > 0 && (
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {consoleHistory.map((item, idx) => (
+                <div
+                  key={`${item.executedAt}-${idx}`}
+                  className="p-3 bg-slate-950 text-slate-100 rounded-md font-mono text-xs border border-slate-800"
+                >
+                  <div className="text-blue-400">$ nova {item.command}</div>
+                  <pre className={`mt-1 whitespace-pre-wrap ${item.ok ? 'text-emerald-300' : 'text-red-400'}`}>
+                    {item.output}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
     </div>

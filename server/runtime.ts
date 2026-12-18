@@ -1,3 +1,4 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,9 +43,9 @@ export function probeLanguageAdapters(force = false): LanguageAdapterInfo[] {
       language: 'python',
       available: Boolean(pyVersion),
       version: pyVersion,
-      compilerOrRuntime: 'CPython Interpreter',
+      compilerOrRuntime: 'CPython Interpreter (Warm Pool)',
       command: 'python3',
-      capabilities: ['Ejecución principal web', 'Subprocesos stdio JSON-lines', 'Verificación py_compile'],
+      capabilities: ['Ejecución principal web', 'Pool persistente stdio JSON-lines', 'Verificación py_compile'],
       restrictions: ['GIL limita paralelismo CPU puro en un solo proceso'],
       health: pyVersion ? 'ready' : 'missing_toolchain',
     },
@@ -66,7 +67,7 @@ export function probeLanguageAdapters(force = false): LanguageAdapterInfo[] {
       language: 'nodejs',
       available: true,
       version: `Node.js ${nodeVersion}`,
-      compilerOrRuntime: 'V8 JIT + Libuv',
+      compilerOrRuntime: 'V8 JIT + Libuv (Warm Pool)',
       command: 'node',
       capabilities: ['I/O asíncrono no bloqueante', 'Parsing JSON rápido', 'Optimización frontend esbuild'],
       restrictions: ['Event loop único por worker para CPU pesada'],
@@ -120,12 +121,388 @@ export function getSandboxDir(projectId: string, moduleId: string, versionId: st
   return dir;
 }
 
+// ---------------------------------------------------------------------------
+// Strict Bridge Input Contract Schema Validator
+// ---------------------------------------------------------------------------
+
+export function validateBridgeInput(
+  contract: ModuleContract,
+  payload: unknown,
+): { valid: boolean; errors: string[] } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { valid: false, errors: ['El payload de entrada debe ser un objeto JSON válido.'] };
+  }
+  const rec = payload as Record<string, unknown>;
+  const errors: string[] = [];
+
+  for (const field of contract.inputs) {
+    const val = rec[field.name];
+    if (val === undefined) continue;
+    if (field.type === 'number') {
+      if (typeof val !== 'number' || Number.isNaN(val) || !Number.isFinite(val)) {
+        errors.push(`Campo '${field.name}' debe ser numérico finito.`);
+      }
+    } else if (field.type === 'boolean') {
+      if (typeof val !== 'boolean') {
+        errors.push(`Campo '${field.name}' debe ser booleano.`);
+      }
+    } else if (field.type === 'string') {
+      if (typeof val !== 'string') {
+        errors.push(`Campo '${field.name}' debe ser texto (string).`);
+      }
+    } else if (field.type === 'number[]') {
+      if (!Array.isArray(val) || val.some((x) => typeof x !== 'number' || !Number.isFinite(x))) {
+        errors.push(`Campo '${field.name}' debe ser un arreglo de números finitos.`);
+      }
+    } else if (field.type === 'string[]') {
+      if (!Array.isArray(val) || val.some((x) => typeof x !== 'string')) {
+        errors.push(`Campo '${field.name}' debe ser un arreglo de cadenas.`);
+      }
+    } else if (field.type === 'object') {
+      if (val === null || typeof val !== 'object') {
+        errors.push(`Campo '${field.name}' debe ser un objeto o colección estructurada.`);
+      }
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Contract Fuzzing Generator
+// ---------------------------------------------------------------------------
+
+export function generateFuzzCases(contract: ModuleContract): ModuleContract['testCases'] {
+  const fuzz: ModuleContract['testCases'] = [];
+
+  const buildInputFromRule = (mode: 'empty' | 'negatives' | 'unicode' | 'large'): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const field of contract.inputs) {
+      if (field.type === 'number[]') {
+        if (mode === 'empty') out[field.name] = [];
+        else if (mode === 'negatives') out[field.name] = [-99.5, -0.001, 0, 14.25, -3.33];
+        else if (mode === 'large') out[field.name] = Array.from({ length: 140 }, (_, i) => Number(((i % 19) * 1.15 - 4).toFixed(2)));
+        else out[field.name] = [1.5, 2.5, 3.5];
+      } else if (field.type === 'string[]') {
+        if (mode === 'empty') out[field.name] = [];
+        else if (mode === 'unicode') out[field.name] = ['SKU-ÁÉÍ', 'SKU-🚀', 'SKU-0', 'SKU-ÁÉÍ'];
+        else if (mode === 'large') out[field.name] = Array.from({ length: 180 }, (_, i) => `FUZZ-${i % 45}`);
+        else out[field.name] = ['F1', 'F2', 'F3'];
+      } else if (field.type === 'number') {
+        if (mode === 'empty') out[field.name] = 0;
+        else if (mode === 'negatives') out[field.name] = 1;
+        else if (mode === 'large') out[field.name] = 12;
+        else out[field.name] = 4;
+      } else if (field.type === 'string') {
+        out[field.name] = mode === 'empty' ? '' : mode === 'unicode' ? 'texto-ñ-ü-Ω' : 'nova-fuzz';
+      } else if (field.type === 'boolean') {
+        out[field.name] = mode !== 'empty';
+      } else if (field.type === 'object') {
+        const sample = contract.sampleInput[field.name];
+        if (Array.isArray(sample)) {
+          if (mode === 'empty') out[field.name] = [];
+          else if (mode === 'negatives') out[field.name] = sample.slice(0, 3);
+          else out[field.name] = sample.slice(0, 40);
+        } else {
+          out[field.name] = sample ?? {};
+        }
+      }
+    }
+    return out;
+  };
+
+  fuzz.push({ name: 'Fuzz 1: Entradas vacías / cero', kind: 'fuzz', input: buildInputFromRule('empty') });
+  fuzz.push({ name: 'Fuzz 2: Valores negativos y decimales', kind: 'fuzz', input: buildInputFromRule('negatives') });
+  fuzz.push({ name: 'Fuzz 3: Cadenas Unicode y duplicados', kind: 'fuzz', input: buildInputFromRule('unicode') });
+  fuzz.push({ name: 'Fuzz 4: Ráfaga de colección densa', kind: 'fuzz', input: buildInputFromRule('large') });
+
+  return fuzz;
+}
+
+// ---------------------------------------------------------------------------
+// Circuit Breaker & Safe Fallback State
+// ---------------------------------------------------------------------------
+
+interface CircuitEntry {
+  failures: number;
+  lastFailureAt: number;
+  openUntil: number;
+  lastError: string | null;
+}
+
+const circuitMap = new Map<string, CircuitEntry>();
+
+export function isCircuitOpen(moduleId: string): { open: boolean; openUntil: number; lastError: string | null } {
+  const entry = circuitMap.get(moduleId);
+  if (!entry) return { open: false, openUntil: 0, lastError: null };
+  const now = Date.now();
+  if (entry.openUntil > now) {
+    return { open: true, openUntil: entry.openUntil, lastError: entry.lastError };
+  }
+  return { open: false, openUntil: 0, lastError: entry.lastError };
+}
+
+export function recordModuleSuccess(moduleId: string): void {
+  circuitMap.delete(moduleId);
+}
+
+export function recordModuleFailure(projectId: string, moduleId: string, errorMsg: string): boolean {
+  const now = Date.now();
+  const prev = circuitMap.get(moduleId);
+  const withinWindow = prev && now - prev.lastFailureAt < 60000;
+  const failures = withinWindow ? prev.failures + 1 : 1;
+  const opened = failures >= 3;
+  circuitMap.set(moduleId, {
+    failures,
+    lastFailureAt: now,
+    openUntil: opened ? now + 30000 : 0,
+    lastError: errorMsg,
+  });
+  if (opened) {
+    addSecurityEvent({
+      severity: 'warning',
+      category: 'sandbox',
+      message: `Circuit Breaker abierto en módulo ${moduleId} tras ${failures} fallos seguidos; tráfico redirigido al respaldo original.`,
+      target: projectId,
+    });
+  }
+  return opened;
+}
+
+export function getCircuitBreakerSnapshot(moduleId: string): { state: 'closed' | 'open'; failures: number; openUntil: number } {
+  const entry = circuitMap.get(moduleId);
+  if (!entry) return { state: 'closed', failures: 0, openUntil: 0 };
+  if (entry.openUntil > Date.now()) {
+    return { state: 'open', failures: entry.failures, openUntil: entry.openUntil };
+  }
+  return { state: 'closed', failures: entry.failures, openUntil: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Warm Worker Pool (Python 3 & Node.js stdio JSON-lines)
+// ---------------------------------------------------------------------------
+
+interface PersistentWorker {
+  key: string;
+  versionId: string;
+  language: SupportedLanguage;
+  child: ChildProcessWithoutNullStreams;
+  buffer: string;
+  pendingResolve: ((line: string) => void) | null;
+  pendingReject: ((err: Error) => void) | null;
+  queue: Promise<void>;
+  alive: boolean;
+  lastUsedAt: number;
+}
+
+const workerPool = new Map<string, PersistentWorker>();
+
+export function getWorkerPoolSize(): number {
+  let count = 0;
+  for (const w of workerPool.values()) {
+    if (w.alive && !w.child.killed) count += 1;
+  }
+  return count;
+}
+
+export function invalidateWorker(versionId: string): void {
+  for (const [key, w] of workerPool.entries()) {
+    if (w.versionId === versionId) {
+      w.alive = false;
+      try {
+        w.child.kill('SIGKILL');
+      } catch {
+        // Ignore already dead process
+      }
+      workerPool.delete(key);
+    }
+  }
+}
+
+function getOrSpawnWorker(
+  projectId: string,
+  moduleId: string,
+  version: ModuleVersion,
+  artifactPath: string,
+): PersistentWorker {
+  const key = `${projectId}:${moduleId}:${version.id}`;
+  const existing = workerPool.get(key);
+  if (existing && existing.alive && !existing.child.killed) {
+    existing.lastUsedAt = Date.now();
+    return existing;
+  }
+
+  const sandboxDir = path.dirname(artifactPath);
+  let child: ChildProcessWithoutNullStreams;
+
+  if (version.language === 'python') {
+    const loopCode = `
+import json, resource, sys, time, importlib.util
+spec = importlib.util.spec_from_file_location("nova_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        payload = json.loads(line)
+        t0 = time.perf_counter_ns()
+        out = mod.compute(payload)
+        t1 = time.perf_counter_ns()
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        sys.stdout.write(json.dumps({"output": out, "computeMs": (t1 - t0) / 1e6, "memoryKb": rss_kb}) + "\\n")
+        sys.stdout.flush()
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"error": str(exc)}) + "\\n")
+        sys.stdout.flush()
+`;
+    child = spawn('python3', ['-u', '-c', loopCode, artifactPath], {
+      cwd: sandboxDir,
+      env: sanitizedSandboxEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } else {
+    const loopCode = `
+import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  try {
+    const payload = JSON.parse(trimmed);
+    const t0 = process.hrtime.bigint();
+    const output = await mod.compute(payload);
+    const t1 = process.hrtime.bigint();
+    const memKb = Math.round(process.memoryUsage().rss / 1024);
+    process.stdout.write(JSON.stringify({ output, computeMs: Number(t1 - t0) / 1e6, memoryKb: memKb }) + '\\n');
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }) + '\\n');
+  }
+});
+`;
+    child = spawn('node', ['--input-type=module', '-e', loopCode, artifactPath], {
+      cwd: sandboxDir,
+      env: sanitizedSandboxEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }
+
+  const worker: PersistentWorker = {
+    key,
+    versionId: version.id,
+    language: version.language,
+    child,
+    buffer: '',
+    pendingResolve: null,
+    pendingReject: null,
+    queue: Promise.resolve(),
+    alive: true,
+    lastUsedAt: Date.now(),
+  };
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    worker.buffer += chunk.toString('utf8');
+    const nlIdx = worker.buffer.indexOf('\n');
+    if (nlIdx !== -1 && worker.pendingResolve) {
+      const line = worker.buffer.slice(0, nlIdx).trim();
+      worker.buffer = worker.buffer.slice(nlIdx + 1);
+      const res = worker.pendingResolve;
+      worker.pendingResolve = null;
+      worker.pendingReject = null;
+      res(line);
+    }
+  });
+
+  child.on('exit', () => {
+    worker.alive = false;
+    workerPool.delete(key);
+    if (worker.pendingReject) {
+      const rej = worker.pendingReject;
+      worker.pendingResolve = null;
+      worker.pendingReject = null;
+      rej(new Error('Worker persistente finalizado inesperadamente'));
+    }
+  });
+
+  child.on('error', (err) => {
+    worker.alive = false;
+    workerPool.delete(key);
+    if (worker.pendingReject) {
+      const rej = worker.pendingReject;
+      worker.pendingResolve = null;
+      worker.pendingReject = null;
+      rej(err);
+    }
+  });
+
+  workerPool.set(key, worker);
+  return worker;
+}
+
+async function runOnPersistentWorker(
+  projectId: string,
+  moduleId: string,
+  version: ModuleVersion,
+  artifactPath: string,
+  payloadStr: string,
+  timeoutMs = 8000,
+): Promise<{ stdout: string; wallMs: number }> {
+  const worker = getOrSpawnWorker(projectId, moduleId, version, artifactPath);
+
+  const runPromise = worker.queue.then(
+    () =>
+      new Promise<{ stdout: string; wallMs: number }>((resolve, reject) => {
+        if (!worker.alive) {
+          reject(new Error('Worker cerrado antes de ejecutar'));
+          return;
+        }
+        const startNs = process.hrtime.bigint();
+        const timer = setTimeout(() => {
+          worker.alive = false;
+          workerPool.delete(worker.key);
+          try {
+            worker.child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          reject(new Error(`Timeout (${timeoutMs} ms) en worker persistente`));
+        }, timeoutMs);
+
+        worker.pendingResolve = (line: string) => {
+          clearTimeout(timer);
+          const wallMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+          resolve({ stdout: line, wallMs });
+        };
+        worker.pendingReject = (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        };
+        worker.child.stdin.write(`${payloadStr}\n`);
+      }),
+  );
+
+  worker.queue = runPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  return runPromise;
+}
+
+// ---------------------------------------------------------------------------
+// Compile / Verify / Invoke
+// ---------------------------------------------------------------------------
+
 export function compileOrVerifyVersion(
   projectId: string,
   moduleId: string,
   version: ModuleVersion,
 ): { ok: boolean; artifactPath: string | null; error?: string } {
   const sandboxDir = getSandboxDir(projectId, moduleId, version.id);
+  invalidateWorker(version.id);
 
   if (version.language === 'python') {
     const srcFile = path.join(sandboxDir, 'module.py');
@@ -267,6 +644,7 @@ export async function invokeModuleVersion(
   moduleId: string,
   version: ModuleVersion,
   input: Record<string, unknown>,
+  usePool = true,
 ): Promise<{
   output: unknown;
   totalMs: number;
@@ -286,9 +664,31 @@ export async function invokeModuleVersion(
   const sandboxDir = path.dirname(compiled.artifactPath);
   const payloadStr = JSON.stringify(input);
 
-  if (version.language === 'python') {
-    // Wrap module.py invocation so we measure pure compute time and peak RSS inside Python accurately
-    const runnerCode = `
+  if (version.language === 'python' || version.language === 'nodejs' || version.language === 'javascript') {
+    if (usePool) {
+      const { stdout, wallMs } = await runOnPersistentWorker(
+        projectId,
+        moduleId,
+        version,
+        compiled.artifactPath,
+        payloadStr,
+      );
+      const parsed = JSON.parse(stdout) as { output?: unknown; computeMs?: number; memoryKb?: number; error?: string };
+      if (parsed.error) {
+        throw new Error(parsed.error);
+      }
+      const computeMs = Number(parsed.computeMs ?? 0);
+      return {
+        output: parsed.output,
+        totalMs: Number(wallMs.toFixed(3)),
+        computeMs: Number(computeMs.toFixed(3)),
+        bridgeMs: Number(Math.max(0.02, wallMs - computeMs).toFixed(3)),
+        memoryKb: Number(parsed.memoryKb ?? 0),
+      };
+    }
+
+    if (version.language === 'python') {
+      const runnerCode = `
 import json, resource, sys, time, importlib.util
 spec = importlib.util.spec_from_file_location("nova_mod", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
@@ -300,23 +700,22 @@ t1 = time.perf_counter_ns()
 rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 print(json.dumps({"output": out, "computeMs": (t1 - t0) / 1e6, "memoryKb": rss_kb}))
 `;
-    const { stdout, wallMs } = await runCommandWithStdin(
-      'python3',
-      ['-c', runnerCode, compiled.artifactPath],
-      payloadStr,
-      sandboxDir,
-    );
-    const parsed = JSON.parse(stdout) as { output: unknown; computeMs: number; memoryKb: number };
-    return {
-      output: parsed.output,
-      totalMs: Number(wallMs.toFixed(3)),
-      computeMs: Number(parsed.computeMs.toFixed(3)),
-      bridgeMs: Number(Math.max(0.05, wallMs - parsed.computeMs).toFixed(3)),
-      memoryKb: Number(parsed.memoryKb),
-    };
-  }
+      const { stdout, wallMs } = await runCommandWithStdin(
+        'python3',
+        ['-c', runnerCode, compiled.artifactPath],
+        payloadStr,
+        sandboxDir,
+      );
+      const parsed = JSON.parse(stdout) as { output: unknown; computeMs: number; memoryKb: number };
+      return {
+        output: parsed.output,
+        totalMs: Number(wallMs.toFixed(3)),
+        computeMs: Number(parsed.computeMs.toFixed(3)),
+        bridgeMs: Number(Math.max(0.05, wallMs - parsed.computeMs).toFixed(3)),
+        memoryKb: Number(parsed.memoryKb),
+      };
+    }
 
-  if (version.language === 'nodejs' || version.language === 'javascript') {
     const runnerCode = `
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -402,6 +801,7 @@ export async function validateCandidateAgainstBaseline(
   baseline: ModuleVersion,
   candidate: ModuleVersion,
   contract: ModuleContract,
+  extraCases: ModuleContract['testCases'] = [],
 ): Promise<{ passed: boolean; summary: string; cases: ValidationCaseResult[] }> {
   const compiled = compileOrVerifyVersion(projectId, moduleId, candidate);
   if (!compiled.ok) {
@@ -412,10 +812,11 @@ export async function validateCandidateAgainstBaseline(
     };
   }
 
+  const allCases = [...contract.testCases, ...extraCases];
   const results: ValidationCaseResult[] = [];
   let allPassed = true;
 
-  for (const tc of contract.testCases) {
+  for (const tc of allCases) {
     try {
       const baseRes = await invokeModuleVersion(projectId, moduleId, baseline, tc.input);
       const candRes = await invokeModuleVersion(projectId, moduleId, candidate, tc.input);
@@ -478,7 +879,6 @@ export async function benchmarkModuleVersion(
   const sandboxDir = path.dirname(compiled.artifactPath);
   const payloadStr = JSON.stringify(sampleInput);
 
-  // Real batch execution inside the target runtime measuring pure per-call compute + bridge overhead
   if (version.language === 'python') {
     const batchRunner = `
 import json, resource, sys, time, importlib.util
@@ -487,7 +887,6 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 iters = int(sys.argv[2])
 payload = json.loads(sys.stdin.read() or "{}")
-# Warm-up
 mod.compute(payload)
 latencies = []
 for _ in range(iters):
@@ -539,7 +938,6 @@ console.log(JSON.stringify({ latencies, memoryKb: memKb }));
   }
 
   if (version.language === 'cpp') {
-    // Pass --bench N when supported, or run sequentially and collect real latencies
     try {
       const { stdout, wallMs } = await runCommandWithStdin(
         compiled.artifactPath,

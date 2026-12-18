@@ -1,15 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   Cpu,
   Layers,
   Package,
   Play,
+  ShieldCheck,
+  Sliders,
   Sparkles,
   XCircle,
 } from 'lucide-react';
 import type {
+  LanguageWeights,
   OptimizationProposal,
   ProfilerSample,
   ProjectRecord,
@@ -35,6 +39,14 @@ interface ProfilerAndOptimizeProps {
   ) => Promise<void>;
   onRunBatch: (proposalIds: string[]) => Promise<BatchResult | null>;
   onToggleDependency: (depId: string) => Promise<void>;
+  onUpdateWeights: (weights: Partial<LanguageWeights>) => Promise<void>;
+  onRunPolicyCycle: () => Promise<void>;
+  onRunFuzz: (moduleId: string) => Promise<{
+    moduleName: string;
+    candidateLabel: string;
+    passed: boolean;
+    summary: string;
+  } | null>;
   onOpenComparator: (proposalId: string) => void;
 }
 
@@ -49,11 +61,20 @@ export const ProfilerAndOptimize: React.FC<ProfilerAndOptimizeProps> = ({
   onPrepareProposal,
   onRunBatch,
   onToggleDependency,
+  onUpdateWeights,
+  onRunPolicyCycle,
+  onRunFuzz,
   onOpenComparator,
 }) => {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchResult, setBatchResult] = useState<BatchResult | null>(null);
   const [useAiForNext, setUseAiForNext] = useState(false);
+  const [weightsDraft, setWeightsDraft] = useState<LanguageWeights>(project.languageWeights);
+  const [fuzzResults, setFuzzResults] = useState<Record<string, { passed: boolean; summary: string }>>({});
+
+  useEffect(() => {
+    setWeightsDraft(project.languageWeights);
+  }, [project.id, project.languageWeights]);
 
   if (mode === 'rendimiento') {
     return (
@@ -140,6 +161,91 @@ export const ProfilerAndOptimize: React.FC<ProfilerAndOptimizeProps> = ({
               </div>
             );
           })}
+        </section>
+
+        {/* Real SVG Telemetry Charts: Compute vs Bridge Overhead & Latency Media vs p95 */}
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="p-5 bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg space-y-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Desglose Cómputo vs Puente NOVA Bridge (Muestras Reales)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Azul: cómputo del módulo · Ámbar: sobrecarga de puente IPC/stdio
+              </p>
+            </div>
+            {(() => {
+              const latestPerMod = project.modules.map((m) => {
+                const s = samples.find((x) => x.moduleId === m.id && x.causeCategory !== 'cache_hit');
+                return {
+                  name: m.name,
+                  compute: s ? s.computeMs : (m.lastAvgMs ?? 0),
+                  bridge: s ? s.bridgeMs : 0,
+                };
+              });
+              const maxVal = Math.max(1, ...latestPerMod.map((x) => x.compute + x.bridge));
+              return (
+                <svg viewBox="0 0 520 175" className="w-full h-44 text-xs">
+                  {latestPerMod.map((item, idx) => {
+                    const y = 16 + idx * 52;
+                    const cW = Math.max(4, Math.round((item.compute / maxVal) * 300));
+                    const bW = Math.max(2, Math.round((item.bridge / maxVal) * 300));
+                    return (
+                      <g key={item.name}>
+                        <text x="4" y={y + 12} className="fill-slate-600 dark:fill-slate-300 font-mono text-[11px]">
+                          {item.name}
+                        </text>
+                        <rect x="4" y={y + 18} width={cW} height="16" rx="2" className="fill-blue-500" />
+                        <rect x={4 + cW} y={y + 18} width={bW} height="16" rx="2" className="fill-amber-500" />
+                        <text
+                          x={12 + cW + bW}
+                          y={y + 30}
+                          className="fill-slate-700 dark:fill-slate-200 font-mono text-[11px]"
+                        >
+                          {item.compute.toFixed(2)} ms + {item.bridge.toFixed(2)} ms
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              );
+            })()}
+          </div>
+
+          <div className="p-5 bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg space-y-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                Comparativa Latencia Media vs Percentil p95
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Verde: latencia media · Pizarra: percentil p95 frente a umbral ({project.latencyThresholdMs} ms)
+              </p>
+            </div>
+            {(() => {
+              const maxP95 = Math.max(
+                project.latencyThresholdMs,
+                ...project.modules.map((m) => m.lastP95Ms ?? m.lastAvgMs ?? 1),
+              );
+              return (
+                <svg viewBox="0 0 520 175" className="w-full h-44 text-xs">
+                  {project.modules.map((m, idx) => {
+                    const y = 16 + idx * 52;
+                    const avgW = Math.max(4, Math.round(((m.lastAvgMs ?? 0) / maxP95) * 320));
+                    const p95W = Math.max(4, Math.round(((m.lastP95Ms ?? 0) / maxP95) * 320));
+                    return (
+                      <g key={m.id}>
+                        <text x="4" y={y + 12} className="fill-slate-600 dark:fill-slate-300 font-mono text-[11px]">
+                          {m.name} ({m.lastAvgMs?.toFixed(2) ?? '—'} / p95 {m.lastP95Ms?.toFixed(2) ?? '—'} ms)
+                        </text>
+                        <rect x="4" y={y + 18} width={avgW} height="8" rx="2" className="fill-emerald-500" />
+                        <rect x="4" y={y + 28} width={p95W} height="8" rx="2" className="fill-slate-400 dark:fill-slate-600" />
+                      </g>
+                    );
+                  })}
+                </svg>
+              );
+            })()}
+          </div>
         </section>
 
         {/* Detailed Profiler Samples */}
@@ -253,8 +359,63 @@ export const ProfilerAndOptimize: React.FC<ProfilerAndOptimizeProps> = ({
                 : `Optimizar ${selectedIds.length > 0 ? selectedIds.length : pendingProposals.length} Secciones en Lote`}
             </button>
           )}
+          <button
+            onClick={onRunPolicyCycle}
+            disabled={busyAction !== null}
+            className="px-4 py-2 text-sm font-medium text-emerald-700 dark:text-emerald-400 bg-white dark:bg-slate-900 border border-emerald-500/40 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 rounded-lg flex items-center gap-2 whitespace-nowrap cursor-pointer"
+          >
+            <Bot className="w-4 h-4" />
+            {busyAction === 'policy-cycle' ? 'Ejecutando Ciclo...' : 'Ciclo Autónomo (Policy Auto)'}
+          </button>
         </div>
       </header>
+
+      {/* Editable Automatic Language Selection Weights */}
+      <section className="p-5 bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Sliders className="w-4 h-4 text-blue-500" /> Pesos Editables de Selección Automática de Lenguaje
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Ajusta las prioridades del proyecto para decidir entre Python, C++17, Rust, Go o Node.js
+            </p>
+          </div>
+          <button
+            onClick={() => onUpdateWeights(weightsDraft)}
+            disabled={busyAction !== null}
+            className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md whitespace-nowrap cursor-pointer"
+          >
+            Guardar Pesos
+          </button>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs">
+          {(
+            [
+              ['speed', 'Velocidad'],
+              ['concurrency', 'Concurrencia'],
+              ['memory', 'Memoria'],
+              ['compatibility', 'Compatibilidad'],
+              ['maintainability', 'Mantenimiento'],
+            ] as const
+          ).map(([key, label]) => (
+            <div key={key} className="space-y-1">
+              <div className="flex justify-between font-mono tabular-nums">
+                <span className="font-sans text-slate-600 dark:text-slate-300">{label}</span>
+                <span>{weightsDraft[key]}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={70}
+                value={weightsDraft[key]}
+                onChange={(e) => setWeightsDraft((w) => ({ ...w, [key]: Number(e.target.value) }))}
+                className="w-full accent-blue-600"
+              />
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Batch Execution Wave Report */}
       {batchResult && (
@@ -488,6 +649,21 @@ export const ProfilerAndOptimize: React.FC<ProfilerAndOptimizeProps> = ({
                     >
                       Probar Rechazo (Candidata Errónea)
                     </button>
+                    <button
+                      onClick={async () => {
+                        const res = await onRunFuzz(prop.moduleId);
+                        if (res) {
+                          setFuzzResults((prev) => ({
+                            ...prev,
+                            [prop.moduleId]: { passed: res.passed, summary: `${res.candidateLabel}: ${res.summary}` },
+                          }));
+                        }
+                      }}
+                      disabled={busyAction !== null}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md whitespace-nowrap flex items-center gap-1 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" /> Fuzzing Contrato
+                    </button>
                     {prop.candidateVersionId && (
                       <button
                         onClick={() => onOpenComparator(prop.id)}
@@ -498,6 +674,17 @@ export const ProfilerAndOptimize: React.FC<ProfilerAndOptimizeProps> = ({
                     )}
                   </div>
                 </div>
+                {fuzzResults[prop.moduleId] && (
+                  <div
+                    className={`p-2.5 text-xs rounded border ${
+                      fuzzResults[prop.moduleId].passed
+                        ? 'border-emerald-500/40 bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-300'
+                        : 'border-red-500/40 bg-red-50/40 dark:bg-red-950/20 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {fuzzResults[prop.moduleId].summary}
+                  </div>
+                )}
               </div>
             );
           })
