@@ -1,0 +1,634 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  Cpu,
+  FolderGit2,
+  GitBranch,
+  GitCompare,
+  History,
+  LayoutDashboard,
+  Menu,
+  Moon,
+  Play,
+  Rocket,
+  Shield,
+  Sun,
+  X,
+  Zap,
+} from 'lucide-react';
+import { CompareDeployHistory } from './components/CompareDeployHistory.tsx';
+import { OverviewAndTurbo } from './components/OverviewAndTurbo.tsx';
+import { ProfilerAndOptimize } from './components/ProfilerAndOptimize.tsx';
+import { ProjectsAndArch } from './components/ProjectsAndArch.tsx';
+import type {
+  AuditEntry,
+  NetworkProbeResult,
+  OptimizationProposal,
+  ProfilerSample,
+  ProjectRecord,
+  SystemOverview,
+  TurboLayerState,
+} from './types.ts';
+
+type NavView =
+  | 'inicio'
+  | 'turbo'
+  | 'proyectos'
+  | 'arquitectura'
+  | 'rendimiento'
+  | 'optimizaciones'
+  | 'comparador'
+  | 'despliegues'
+  | 'historial'
+  | 'seguridad';
+
+const NAV_ITEMS: Array<{ id: NavView; label: string; icon: typeof LayoutDashboard }> = [
+  { id: 'inicio', label: 'Inicio', icon: LayoutDashboard },
+  { id: 'turbo', label: 'NOVA TURBO', icon: Zap },
+  { id: 'proyectos', label: 'Proyectos', icon: FolderGit2 },
+  { id: 'arquitectura', label: 'Arquitectura', icon: GitBranch },
+  { id: 'rendimiento', label: 'Rendimiento', icon: Activity },
+  { id: 'optimizaciones', label: 'Optimizaciones', icon: Cpu },
+  { id: 'comparador', label: 'Comparador', icon: GitCompare },
+  { id: 'despliegues', label: 'Despliegues', icon: Rocket },
+  { id: 'historial', label: 'Historial', icon: History },
+  { id: 'seguridad', label: 'Lenguajes y Seguridad', icon: Shield },
+];
+
+export default function App() {
+  const [view, setView] = useState<NavView>('inicio');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [dark, setDark] = useState(true);
+
+  const [overview, setOverview] = useState<SystemOverview | null>(null);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>('py-commerce-engine');
+  const [samples, setSamples] = useState<ProfilerSample[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+
+  const [loading, setLoading] = useState(true);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (dark) root.classList.add('dark');
+    else root.classList.remove('dark');
+  }, [dark]);
+
+  const refreshData = useCallback(async (targetProjectId?: string) => {
+    try {
+      const [ovRes, prRes] = await Promise.all([
+        fetch('/api/overview'),
+        fetch('/api/projects'),
+      ]);
+      const ovData = (await ovRes.json()) as SystemOverview;
+      const prData = (await prRes.json()) as ProjectRecord[];
+
+      setOverview(ovData);
+      setProjects(prData);
+
+      const chosenId =
+        targetProjectId && prData.some((p) => p.id === targetProjectId)
+          ? targetProjectId
+          : prData.some((p) => p.id === activeProjectId)
+            ? activeProjectId
+            : prData[0]?.id;
+
+      if (chosenId) {
+        setActiveProjectId(chosenId);
+        const detailRes = await fetch(`/api/projects/${chosenId}`);
+        if (detailRes.ok) {
+          const detail = (await detailRes.json()) as {
+            project: ProjectRecord;
+            profilerSamples: ProfilerSample[];
+            auditLogs: AuditEntry[];
+          };
+          setSamples(detail.profilerSamples);
+          setAuditLogs(detail.auditLogs);
+        }
+      }
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Error cargando estado del servidor NOVA',
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    void refreshData();
+  }, [refreshData]);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null;
+
+  const runAction = async <T,>(
+    actionKey: string,
+    fn: () => Promise<T>,
+    successMsg?: string,
+  ): Promise<T | null> => {
+    setBusyAction(actionKey);
+    setNotice(null);
+    try {
+      const result = await fn();
+      if (successMsg) setNotice({ kind: 'ok', text: successMsg });
+      return result;
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunProfile = async (runs = 3) => {
+    if (!activeProject) return;
+    await runAction(
+      'profile',
+      async () => {
+        const res = await fetch(`/api/projects/${activeProject.id}/profile`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ runs }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error ejecutando perfilado');
+        await refreshData(activeProject.id);
+      },
+      `Perfilado real completado (${runs} iteraciones por módulo).`,
+    );
+  };
+
+  const handleUpdateTurbo = async (patch: Partial<TurboLayerState>) => {
+    if (!activeProject) return;
+    await runAction('turbo-patch', async () => {
+      const res = await fetch(`/api/projects/${activeProject.id}/turbo`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ turboState: patch }),
+      });
+      if (!res.ok) throw new Error('No se pudo actualizar NOVA TURBO');
+      await refreshData(activeProject.id);
+    });
+  };
+
+  const handleRunWebOptimizer = async (apply: boolean) => {
+    if (!activeProject) return;
+    await runAction(
+      'web-opt',
+      async () => {
+        const res = await fetch(`/api/projects/${activeProject.id}/web-optimizer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apply }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error optimizando assets frontend');
+        await refreshData(activeProject.id);
+      },
+      apply
+        ? 'Assets frontend optimizados con esbuild y Brotli.'
+        : 'Auditoría frontend completada.',
+    );
+  };
+
+  const handleClearCache = async () => {
+    await runAction(
+      'cache-clear',
+      async () => {
+        await fetch('/api/cache/clear', { method: 'POST' });
+        await refreshData(activeProject?.id);
+      },
+      'NOVA CACHE vaciada.',
+    );
+  };
+
+  const handleRunHttpBench = async () => {
+    if (!activeProject) return null;
+    return runAction('http-bench', async () => {
+      const res = await fetch(`/api/projects/${activeProject.id}/turbo/http-bench`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error en benchmark HTTP');
+      await refreshData(activeProject.id);
+      return data;
+    });
+  };
+
+  const handleProbeNetwork = async (url: string): Promise<NetworkProbeResult | null> => {
+    return runAction('net-probe', async () => {
+      const res = await fetch('/api/network/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url,
+          antiSsrf: activeProject?.turboState.shieldAntiSsrf ?? true,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error sondeando red');
+      await refreshData(activeProject?.id);
+      return data.result as NetworkProbeResult;
+    });
+  };
+
+  const handleAnalyze = async () => {
+    if (!activeProject) return;
+    await runAction(
+      'analyze',
+      async () => {
+        const res = await fetch(`/api/projects/${activeProject.id}/analyze`, { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error analizando módulos');
+        await refreshData(activeProject.id);
+      },
+      'Análisis determinista completado.',
+    );
+  };
+
+  const handlePrepareProposal = async (
+    proposalId: string,
+    opts?: { useOptionalAi?: boolean; simulateRegressionTest?: boolean },
+  ) => {
+    if (!activeProject) return;
+    await runAction(`prep:${proposalId}`, async () => {
+      const res = await fetch(
+        `/api/projects/${activeProject.id}/proposals/${proposalId}/prepare`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(opts ?? {}),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error preparando versión candidata');
+      setSelectedProposalId(proposalId);
+      await refreshData(activeProject.id);
+      const prop = data.proposal as OptimizationProposal;
+      setNotice({
+        kind: prop.status === 'validated' ? 'ok' : 'error',
+        text: prop.validationSummary || 'Validación finalizada.',
+      });
+    });
+  };
+
+  const handleRunBatch = async (proposalIds: string[]) => {
+    if (!activeProject) return null;
+    return runAction(
+      'batch',
+      async () => {
+        const res = await fetch(`/api/projects/${activeProject.id}/proposals/batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proposalIds }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error en lote paralelo');
+        await refreshData(activeProject.id);
+        return data;
+      },
+      'Lote multi-sección procesado respetando el grafo de conflictos.',
+    );
+  };
+
+  const handleToggleDependency = async (depId: string) => {
+    if (!activeProject) return;
+    await runAction(
+      `dep:${depId}`,
+      async () => {
+        const res = await fetch(
+          `/api/projects/${activeProject.id}/dependencies/${depId}/apply`,
+          { method: 'POST' },
+        );
+        if (!res.ok) throw new Error('Error actualizando dependencia');
+        await refreshData(activeProject.id);
+      },
+      'Manifiesto de dependencias actualizado.',
+    );
+  };
+
+  const handleDeployModule = async (
+    moduleId: string,
+    versionId: string,
+    mode: 'active' | 'canary' | 'shadow',
+    canaryPercent?: number,
+  ) => {
+    if (!activeProject) return null;
+    return runAction(
+      `deploy:${moduleId}`,
+      async () => {
+        const res = await fetch(
+          `/api/projects/${activeProject.id}/modules/${moduleId}/deploy`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ versionId, mode, canaryPercent }),
+          },
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error en despliegue');
+        await refreshData(activeProject.id);
+        return data;
+      },
+      mode === 'shadow'
+        ? 'Prueba Shadow Traffic completada.'
+        : mode === 'canary'
+          ? `Tráfico Canary (${canaryPercent}%) activado.`
+          : 'Versión promovida al 100% de tráfico.',
+    );
+  };
+
+  const handleRollbackModule = async (moduleId: string, reason: string) => {
+    if (!activeProject) return;
+    await runAction(
+      `rollback:${moduleId}`,
+      async () => {
+        const res = await fetch(
+          `/api/projects/${activeProject.id}/modules/${moduleId}/rollback`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason }),
+          },
+        );
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error ejecutando rollback');
+        await refreshData(activeProject.id);
+      },
+      'Rollback instantáneo completado. Versión original restaurada.',
+    );
+  };
+
+  const handleImportProject = async (payload: {
+    name: string;
+    description?: string;
+    origin: 'imported_zip' | 'imported_local' | 'imported_files';
+    zipBase64?: string;
+    localPath?: string;
+    files?: Array<{ relativePath: string; content: string }>;
+  }) => {
+    await runAction(
+      'import',
+      async () => {
+        const res = await fetch('/api/projects/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error importando proyecto');
+        await refreshData(data.id);
+        setView('inicio');
+      },
+      'Proyecto importado y escaneado con éxito.',
+    );
+  };
+
+  const handleUpdateSourceAndWatch = async (moduleId: string, sourceCode: string) => {
+    if (!activeProject) return null;
+    return runAction('watch', async () => {
+      const res = await fetch(
+        `/api/projects/${activeProject.id}/modules/${moduleId}/update-source`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourceCode }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error actualizando código');
+      await refreshData(activeProject.id);
+      return data as { message: string; autoRolledBack: boolean };
+    });
+  };
+
+  const handleInvokeLiveModule = async (moduleId: string) => {
+    if (!activeProject) return null;
+    return runAction(`invoke:${moduleId}`, async () => {
+      const res = await fetch(`/api/projects/${activeProject.id}/invoke/${moduleId}`, {
+        method: 'GET',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Error invocando módulo');
+      await refreshData(activeProject.id);
+      return data as Record<string, unknown>;
+    });
+  };
+
+  if (loading || !overview || !activeProject) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B1120] text-slate-600 dark:text-slate-300 text-sm">
+        Inicializando NOVA CORE, NOVA TURBO y adaptadores de runtime...
+      </div>
+    );
+  }
+
+  const currentNavLabel = NAV_ITEMS.find((n) => n.id === view)?.label ?? 'Inicio';
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100">
+      {/* Sidebar Navigation */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-64 bg-white dark:bg-[#0F172A] border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform lg:static lg:translate-x-0 ${
+          mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <span className="font-display font-bold text-lg tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+            NOVA
+          </span>
+          <button
+            onClick={() => setMobileNavOpen(false)}
+            className="lg:hidden p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+            aria-label="Cerrar navegación"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-3 border-b border-slate-200 dark:border-slate-800">
+          <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1 px-1">
+            Proyecto Activo
+          </label>
+          <select
+            value={activeProject.id}
+            onChange={(e) => void refreshData(e.target.value)}
+            className="w-full px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 truncate"
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => {
+                  setView(item.id);
+                  setMobileNavOpen(false);
+                }}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-blue-600 text-white font-medium'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+          {activeProject.turboState.aiOptionalEnabled
+            ? 'Modo: Determinista + IA Opcional'
+            : 'Modo: 100% Determinista'}
+        </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar Contract: Breadcrumb on left, 1 theme toggle + 1 primary CTA on right */}
+        <header className="h-14 px-6 bg-white dark:bg-[#0F172A] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-1.5 text-slate-600 dark:text-slate-300"
+              aria-label="Abrir navegación"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="text-sm text-slate-500 dark:text-slate-400 truncate">
+              <span>Proyectos</span>
+              <span className="mx-2">/</span>
+              <span className="text-slate-700 dark:text-slate-200">{activeProject.name}</span>
+              <span className="mx-2">/</span>
+              <span className="font-medium text-slate-900 dark:text-white">{currentNavLabel}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              onClick={() => setDark((d) => !d)}
+              className="p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+              aria-label="Cambiar tema claro/oscuro"
+              title="Cambiar tema"
+            >
+              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              onClick={() => void handleRunProfile(3)}
+              disabled={busyAction !== null}
+              className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {busyAction === 'profile' ? 'Midiendo...' : 'Ejecutar Diagnóstico'}
+            </button>
+          </div>
+        </header>
+
+        {/* Feedback Banner */}
+        {notice && (
+          <div
+            className={`px-6 py-2.5 text-xs border-b flex items-center justify-between ${
+              notice.kind === 'error'
+                ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-700 dark:text-red-300'
+                : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button onClick={() => setNotice(null)} className="font-medium underline cursor-pointer">
+              Cerrar
+            </button>
+          </div>
+        )}
+
+        {/* Active View Content */}
+        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
+          {(view === 'inicio' || view === 'turbo') && (
+            <OverviewAndTurbo
+              mode={view}
+              project={activeProject}
+              overview={overview}
+              samples={samples}
+              auditLogs={auditLogs}
+              busyAction={busyAction}
+              onNavigate={(v) => setView(v as NavView)}
+              onRunProfile={() => handleRunProfile(3)}
+              onUpdateTurbo={handleUpdateTurbo}
+              onRunWebOptimizer={handleRunWebOptimizer}
+              onClearCache={handleClearCache}
+              onRunHttpBench={handleRunHttpBench}
+              onProbeNetwork={handleProbeNetwork}
+              onRollbackModule={handleRollbackModule}
+            />
+          )}
+
+          {(view === 'proyectos' || view === 'arquitectura') && (
+            <ProjectsAndArch
+              mode={view}
+              projects={projects}
+              activeProject={activeProject}
+              busyAction={busyAction}
+              onSelectProject={(id) => void refreshData(id)}
+              onImportProject={handleImportProject}
+              onUpdateSourceAndWatch={handleUpdateSourceAndWatch}
+              onInvokeLiveModule={handleInvokeLiveModule}
+            />
+          )}
+
+          {(view === 'rendimiento' || view === 'optimizaciones') && (
+            <ProfilerAndOptimize
+              mode={view}
+              project={activeProject}
+              overview={overview}
+              samples={samples}
+              busyAction={busyAction}
+              onRunProfile={handleRunProfile}
+              onAnalyze={handleAnalyze}
+              onPrepareProposal={handlePrepareProposal}
+              onRunBatch={handleRunBatch}
+              onToggleDependency={handleToggleDependency}
+              onOpenComparator={(propId) => {
+                setSelectedProposalId(propId);
+                setView('comparador');
+              }}
+            />
+          )}
+
+          {(view === 'comparador' ||
+            view === 'despliegues' ||
+            view === 'historial' ||
+            view === 'seguridad') && (
+            <CompareDeployHistory
+              mode={view}
+              project={activeProject}
+              overview={overview}
+              auditLogs={auditLogs}
+              selectedProposalId={selectedProposalId}
+              busyAction={busyAction}
+              onSelectProposalId={setSelectedProposalId}
+              onDeployModule={handleDeployModule}
+              onRollbackModule={handleRollbackModule}
+            />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

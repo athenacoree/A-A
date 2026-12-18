@@ -1,0 +1,434 @@
+NOVA — DOCUMENTO MAESTRO DE PLANIFICACIÓN Sistema de ejecución
+multilenguaje y optimización autónoma de aplicaciones web Versión: 1.0
+Fecha: 17 de diciembre de 2026 Destino: implementación asistida en
+Google AI Studio
+
+====================================================================== 1.
+VISIÓN DEL PROYECTO
+======================================================================
+
+NOVA será una plataforma de desarrollo y ejecución capaz de construir,
+ejecutar, supervisar y optimizar aplicaciones web que utilicen varios
+lenguajes de programación dentro de un mismo proyecto y servidor.
+
+La aplicación debe sentirse como un único sistema integrado, aunque
+internamente sus partes estén escritas en tecnologías diferentes.
+
+Ejemplo principal: - Una página web está desarrollada principalmente en
+Python. - Una sección concreta presenta lentitud. - NOVA identifica esa
+sección, analiza su comportamiento y determina si existe una
+implementación equivalente más eficiente en otro lenguaje. - Si la
+optimización es viable, NOVA prepara una versión alternativa, ejecuta
+pruebas y compara resultados. - Solo activa la nueva implementación
+cuando demuestra que funciona correctamente y ofrece una mejora
+medible. - El resto de la página continúa funcionando en Python, sin
+obligar a convertir todo el proyecto.
+
+La optimización debe ser selectiva, reversible, medible y segura. NOVA
+no debe cambiar código solo por cambiarlo ni asumir que otro lenguaje
+siempre será más rápido.
+
+======================================================================
+2. OBJETIVOS PRINCIPALES
+======================================================================
+
+1.  Permitir varios lenguajes simultáneos en un mismo proyecto.
+2.  Ejecutar módulos escritos en lenguajes distintos como una sola
+    aplicación.
+3.  Detectar automáticamente cuellos de botella de rendimiento.
+4.  Identificar qué función, ruta, componente o sección provoca la
+    lentitud.
+5.  Recomendar una tecnología alternativa cuando exista una ventaja
+    razonable.
+6.  Traducir o reimplementar únicamente la parte seleccionada.
+7.  Verificar que la nueva versión conserva el comportamiento esperado.
+8.  Comparar rendimiento, consumo de memoria, latencia y estabilidad.
+9.  Publicar la optimización de forma controlada.
+10. Mantener la posibilidad de volver inmediatamente a la versión
+    anterior.
+11. Conservar una arquitectura extensible para añadir lenguajes y
+    runtimes.
+12. Ofrecer un panel visual para controlar proyectos, servicios,
+    métricas y cambios.
+
+======================================================================
+3. PRINCIPIO FUNDAMENTAL: UN PROYECTO, VARIOS LENGUAJES
+======================================================================
+
+NOVA no debe exigir que todo el proyecto esté escrito en un único
+lenguaje.
+
+Cada módulo tendrá: - Identificador único. - Lenguaje y versión. -
+Runtime o entorno de ejecución. - Dependencias. - Entradas y salidas
+declaradas. - Contrato de comunicación. - Límites de recursos. - Estado
+de salud. - Métricas de rendimiento. - Versión activa y versiones
+anteriores.
+
+Los módulos se comunicarán mediante interfaces bien definidas. Se
+priorizarán interfaces HTTP/REST, gRPC o mensajes internos, según el
+caso. Para módulos que se ejecuten dentro del mismo proceso se podrán
+utilizar interfaces nativas o bindings cuando sean estables y
+justificables.
+
+Ejemplo conceptual: - Interfaz y lógica principal: Python. -
+Procesamiento intensivo: Rust, Go, C++ u otra alternativa adecuada. -
+Interfaz web: JavaScript/TypeScript. - Consultas y almacenamiento:
+SQL. - Otros servicios: el lenguaje que mejor se adapte a cada
+responsabilidad.
+
+La elección del lenguaje debe depender de mediciones, compatibilidad,
+facilidad de mantenimiento y disponibilidad de bibliotecas; no de una
+lista fija de lenguajes supuestamente más rápidos.
+
+======================================================================
+4. ARQUITECTURA GENERAL
+======================================================================
+
+A. NOVA CORE Centro de coordinación del sistema. Responsabilidades: -
+Registrar proyectos, módulos y versiones. - Mantener el estado
+general. - Coordinar análisis, compilación, pruebas y despliegues. -
+Gestionar políticas y permisos. - Mantener el historial de operaciones.
+
+B. NOVA BRIDGE Capa de interoperabilidad entre lenguajes.
+Responsabilidades: - Definir contratos de entrada y salida. - Adaptar
+tipos de datos cuando sea necesario. - Facilitar la comunicación entre
+módulos. - Gestionar errores, tiempos de espera y límites. - Evitar que
+una incompatibilidad interna afecte a toda la aplicación.
+
+C. NOVA RUNTIME Entorno que ejecuta los distintos lenguajes.
+Responsabilidades: - Administrar runtimes y versiones. - Iniciar y
+detener módulos. - Aislar dependencias. - Supervisar consumo de CPU y
+memoria. - Aplicar límites de recursos. - Reiniciar módulos que fallen
+de acuerdo con políticas configuradas.
+
+D. NOVA DATA Capa de datos. Responsabilidades: - Conexiones y
+adaptadores de bases de datos. - Migraciones controladas. - Validación
+de esquemas. - Gestión de transacciones cuando corresponda. - Registro
+de cambios y compatibilidad entre versiones.
+
+E. NOVA TRANSPORT Comunicación interna y externa. Responsabilidades: -
+HTTP/REST. - gRPC cuando aporte ventajas. - Mensajería y tareas
+asíncronas. - Control de tiempos de espera y reintentos. - Registro de
+trazas para diagnosticar llamadas entre módulos.
+
+F. NOVA SHIELD Seguridad y aislamiento. Responsabilidades: - Ejecutar
+código generado en entornos aislados. - Limitar permisos, archivos, red
+y recursos. - Gestionar secretos fuera del código fuente. - Verificar
+dependencias. - Registrar quién autorizó cada cambio. - Evitar que el
+optimizador publique código sin validación.
+
+G. NOVA WEB Interfaz de administración. Responsabilidades: - Panel de
+proyectos. - Mapa de módulos y lenguajes. - Métricas en tiempo real. -
+Estado de servicios. - Comparación de versiones. - Aprobación o rechazo
+de optimizaciones. - Historial y restauración.
+
+H. NOVA CONSOLE Herramientas para desarrolladores. Responsabilidades: -
+Crear proyectos. - Registrar módulos. - Consultar diagnósticos. -
+Ejecutar pruebas. - Ver logs. - Administrar configuraciones. -
+Automatizar tareas repetibles.
+
+======================================================================
+5. MOTOR DE OPTIMIZACIÓN AUTÓNOMA
+======================================================================
+
+Este es el componente diferenciador de NOVA. Debe trabajar como un
+proceso controlado y verificable, no como un traductor que modifica el
+proyecto a ciegas.
+
+5.1 PROFILER — MEDICIÓN - Medir tiempos de respuesta. - Medir latencia
+por función, ruta o módulo. - Medir uso de CPU y memoria. - Detectar
+operaciones repetidas. - Identificar consultas lentas. - Registrar
+errores y tiempos de espera. - Distinguir problemas de código, red, base
+de datos o infraestructura.
+
+5.2 ANALYZER — DIAGNÓSTICO - Analizar los datos del profiler. -
+Localizar el componente responsable. - Determinar si el problema es
+realmente de ejecución. - Detectar dependencias y efectos secundarios. -
+Comprobar si el módulo puede separarse de forma segura. - Estimar el
+beneficio potencial de una optimización.
+
+5.3 PLANNER — PLAN DE CAMBIO Antes de modificar nada debe generar un
+plan que indique: - Qué módulo se propone optimizar. - Por qué se
+seleccionó. - Qué lenguaje o tecnología alternativa se propone. - Qué
+interfaces deben conservarse. - Qué dependencias cambiarían. - Qué
+riesgos existen. - Qué pruebas serán necesarias. - Qué mejora se espera
+y cómo se medirá.
+
+5.4 TRANSLATOR / REIMPLEMENTER - Traducir código cuando la equivalencia
+sea razonablemente demostrable. - Si una traducción directa no es
+fiable, generar una implementación equivalente basada en el contrato del
+módulo. - Conservar las interfaces públicas. - Mantener el código
+original. - Documentar las decisiones y las partes que requieran
+revisión humana. - No prometer traducción universal: algunos lenguajes,
+bibliotecas o patrones no tienen equivalencia directa.
+
+5.5 VALIDATOR — PRUEBAS - Pruebas unitarias. - Pruebas de integración. -
+Pruebas de contrato. - Pruebas con casos límite. - Comparación de
+resultados entre versión original y candidata. - Comprobación de
+errores, seguridad y consumo de recursos. - Rechazar la versión
+candidata si no conserva el comportamiento esperado.
+
+5.6 BENCHMARKER — COMPARACIÓN Ejecutar ambas versiones bajo condiciones
+comparables y registrar: - Latencia media y percentiles. - Operaciones
+por segundo. - CPU. - Memoria. - Errores. - Estabilidad durante una
+prueba prolongada.
+
+La nueva versión solo se considera mejor si supera criterios definidos y
+no empeora de forma inaceptable otras métricas.
+
+5.7 DEPLOYER — ACTIVACIÓN - Crear una versión candidata. - Activarla
+primero en pruebas o en una fracción controlada del tráfico. - Vigilar
+las métricas. - Ampliar la activación si todo funciona correctamente. -
+Detener el despliegue si aparecen errores o regresiones.
+
+5.8 ROLLBACK — REVERSIÓN - Conservar siempre la implementación
+anterior. - Permitir volver a ella rápidamente. - Restaurar
+configuración y rutas de ejecución. - Registrar la causa de la
+reversión. - No borrar el código original como consecuencia de una
+optimización.
+
+======================================================================
+6. CÓMO FUNCIONARÁ EL CASO DE PYTHON CON UNA SECCIÓN LENTA
+======================================================================
+
+1.  El proyecto se ejecuta normalmente en Python.
+2.  NOVA recoge métricas sin modificar el código.
+3.  El profiler detecta que una función o sección concreta consume
+    demasiado tiempo o recursos.
+4.  El analyzer identifica la causa y determina si esa sección puede
+    aislarse.
+5.  El planner propone una alternativa, por ejemplo Rust, Go o una
+    biblioteca nativa, según la naturaleza del trabajo.
+6.  El reimplementer crea una versión candidata que respeta el contrato
+    original.
+7.  El validator ejecuta las mismas pruebas y compara los resultados.
+8.  El benchmarker mide ambas versiones en condiciones equivalentes.
+9.  Si la candidata no es correcta o no mejora lo suficiente, se
+    descarta.
+10. Si supera las comprobaciones, NOVA permite activarla gradualmente.
+11. El resto del proyecto continúa en Python.
+12. Si aparecen problemas, NOVA restaura la implementación anterior.
+
+La conversión debe afectar solo al módulo seleccionado, no a la página
+completa.
+
+======================================================================
+7. ESTRATEGIAS DE INTEROPERABILIDAD
+======================================================================
+
+NOVA debe elegir el mecanismo más sencillo que cumpla los requisitos:
+
+-   Servicio independiente: útil cuando el módulo necesita aislamiento o
+    escala por separado.
+-   HTTP/REST: sencillo y compatible con numerosos lenguajes.
+-   gRPC: útil para comunicación tipada y eficiente entre servicios.
+-   Extensión nativa o binding: útil cuando se necesita integrar una
+    rutina rápida directamente con Python, siempre que el mantenimiento
+    sea razonable.
+-   Cola de tareas: adecuada para trabajos asíncronos que no necesitan
+    responder inmediatamente.
+-   WebAssembly: posible opción futura para ejecutar determinados
+    módulos de forma portable y aislada.
+
+No se debe introducir una capa de comunicación compleja para una función
+pequeña si una extensión nativa o una solución más simple resulta mejor.
+
+======================================================================
+8. LENGUAJES Y SOPORTE PROGRESIVO
+======================================================================
+
+El sistema debe ser extensible mediante adaptadores de lenguaje.
+
+Primera etapa sugerida: - Python como lenguaje principal inicial. -
+JavaScript/TypeScript para componentes web y servicios compatibles. -
+Rust para módulos donde el rendimiento y la seguridad de memoria sean
+útiles. - Go para servicios concurrentes y herramientas de
+infraestructura.
+
+Etapas posteriores: - Java/Kotlin. - C/C++. - PHP. - Ruby. - Otros
+lenguajes mediante adaptadores.
+
+Cada adaptador debe declarar: - Versiones compatibles. - Forma de
+compilar o ejecutar. - Gestión de dependencias. - Formato de errores y
+logs. - Pruebas disponibles. - Restricciones conocidas.
+
+No se debe afirmar que todos los lenguajes pueden convertirse
+automáticamente entre sí. La prioridad es una integración fiable y la
+optimización de módulos bien delimitados.
+
+======================================================================
+9. PANEL DE CONTROL Y EXPERIENCIA DE USUARIO
+======================================================================
+
+La interfaz debe ser moderna, clara y profesional.
+
+Pantallas principales: 1. Inicio: estado general de NOVA y proyectos. 2.
+Proyectos: listado, creación y configuración. 3. Arquitectura:
+visualización de módulos, lenguajes y conexiones. 4. Rendimiento:
+gráficas de latencia, CPU, memoria y errores. 5. Optimizaciones:
+propuestas, pruebas y resultados. 6. Comparador: versión original frente
+a candidata. 7. Despliegues: versiones activas y estado de publicación.
+8. Historial: cambios, aprobaciones y reversiones. 9. Lenguajes:
+adaptadores y runtimes instalados. 10. Seguridad: permisos, límites,
+secretos y auditoría.
+
+Cada propuesta de optimización debe explicar claramente: - Qué se
+detectó. - Qué parte se cambiará. - Qué lenguaje se propone. - Qué
+beneficio se espera. - Qué pruebas se realizaron. - Qué resultados se
+obtuvieron. - Cómo restaurar la versión anterior.
+
+Debe existir un modo automático con políticas configurables y un modo
+supervisado en el que el usuario apruebe los cambios antes de
+activarlos.
+
+======================================================================
+10. SEGURIDAD, FIABILIDAD Y CONTROL
+======================================================================
+
+Requisitos obligatorios: - No ejecutar código generado directamente en
+el entorno principal. - Usar entornos aislados para compilar y probar. -
+Limitar CPU, memoria, tiempo y acceso a archivos. - Controlar el acceso
+a la red. - Analizar dependencias y versiones. - No incluir claves
+privadas ni secretos en el código. - Registrar cada acción
+automatizada. - Mantener versiones y copias del código original. -
+Requerir validación antes de activar cambios. - Aplicar límites de tasa
+y tiempos de espera a servicios. - Evitar que un módulo defectuoso
+detenga todo el sistema. - Proteger los datos de prueba y producción.
+
+La autonomía nunca debe significar permiso ilimitado para cambiar o
+publicar cualquier cosa.
+
+======================================================================
+11. FASES DE IMPLEMENTACIÓN
+======================================================================
+
+FASE 1 — FUNDACIÓN - Crear el repositorio y estructura del proyecto. -
+Definir arquitectura modular. - Crear NOVA Core. - Definir el formato de
+manifiesto de proyecto y módulo. - Crear registro de módulos y
+lenguajes. - Preparar logs y configuración. Resultado: NOVA puede
+registrar y administrar un proyecto sencillo.
+
+FASE 2 — EJECUCIÓN MULTILENGUAJE - Crear NOVA Runtime. - Implementar
+adaptador Python. - Implementar un segundo adaptador, preferentemente
+Rust o Go. - Crear NOVA Bridge. - Ejecutar módulos de ambos lenguajes
+dentro de una aplicación. - Definir contratos y manejo de errores.
+Resultado: una aplicación puede combinar módulos de lenguajes
+diferentes.
+
+FASE 3 — OBSERVABILIDAD - Implementar métricas de latencia. - Medir CPU
+y memoria. - Añadir trazas entre módulos. - Crear profiler y panel de
+rendimiento. - Identificar módulos lentos. Resultado: NOVA puede
+detectar y explicar cuellos de botella.
+
+FASE 4 — OPTIMIZACIÓN ASISTIDA - Implementar analyzer y planner. -
+Generar propuestas de optimización. - Crear reimplementaciones
+candidatas. - Ejecutar pruebas automáticas. - Comparar resultados y
+rendimiento. Resultado: NOVA puede preparar y validar una alternativa
+sin publicarla automáticamente.
+
+FASE 5 — DESPLIEGUE CONTROLADO - Crear gestión de versiones. -
+Implementar activación gradual. - Vigilar métricas después del cambio. -
+Implementar rollback automático y manual. Resultado: las optimizaciones
+aprobadas pueden activarse con seguridad.
+
+FASE 6 — AUTOMATIZACIÓN - Añadir políticas configurables. - Permitir
+análisis programados. - Permitir optimizaciones automáticas dentro de
+límites aprobados. - Añadir auditoría y notificaciones. Resultado: NOVA
+puede mantener optimizaciones bajo supervisión y reglas.
+
+FASE 7 — EXPANSIÓN - Añadir adaptadores para más lenguajes. - Mejorar
+análisis estático. - Añadir soporte para WebAssembly cuando aporte
+valor. - Mejorar la interfaz y los informes. - Incorporar pruebas de
+carga y escenarios distribuidos. Resultado: plataforma extensible y
+preparada para proyectos mayores.
+
+======================================================================
+12. MVP: PRIMERA VERSIÓN FUNCIONAL
+======================================================================
+
+No se debe intentar construir todo al mismo tiempo.
+
+El primer producto funcional debe demostrar este escenario:
+
+-   Crear un proyecto web cuyo backend principal esté escrito en Python.
+-   Registrar una función de procesamiento como módulo independiente.
+-   Ejecutar ese módulo desde Python mediante un contrato estable.
+-   Añadir una implementación alternativa en Rust o Go.
+-   Ejecutar las mismas pruebas sobre ambas versiones.
+-   Medir tiempo de ejecución y consumo.
+-   Mostrar una comparación en el panel.
+-   Permitir seleccionar la versión activa.
+-   Volver a Python con una operación de rollback.
+
+El MVP no necesita traducir cualquier programa de forma universal. Debe
+probar que la arquitectura multilenguaje y el ciclo de optimización
+selectiva funcionan.
+
+======================================================================
+13. CRITERIOS DE ACEPTACIÓN
+======================================================================
+
+NOVA se considerará funcional en su primera versión cuando:
+
+1.  Un proyecto pueda contener al menos dos lenguajes.
+2.  Los módulos puedan comunicarse mediante contratos definidos.
+3.  Un módulo pueda cambiar de implementación sin reescribir toda la
+    aplicación.
+4.  El profiler pueda identificar un módulo lento en una prueba
+    controlada.
+5.  El sistema pueda preparar una implementación candidata.
+6.  Las pruebas detecten resultados incorrectos.
+7.  El benchmark compare las dos implementaciones.
+8.  Una versión que no mejore o falle no sea activada.
+9.  Una versión aprobada pueda activarse y revertirse.
+10. El panel muestre qué ocurrió y por qué.
+
+======================================================================
+14. INSTRUCCIONES PARA GOOGLE AI STUDIO
+======================================================================
+
+Usa este documento como especificación maestra del proyecto NOVA.
+
+Antes de escribir código: 1. Analiza el documento completo. 2. Propón
+una arquitectura técnica concreta y justifica las tecnologías. 3. Diseña
+la estructura de carpetas y módulos. 4. Define los contratos entre
+componentes. 5. Identifica riesgos y limitaciones. 6. Divide el trabajo
+en entregas pequeñas y verificables. 7. No elimines requisitos para
+simplificar sin explicar el impacto.
+
+Durante la implementación: - Trabaja por fases, empezando por el MVP. -
+Entrega código ejecutable, no solo demostraciones visuales. - Mantén los
+módulos separados y documentados. - No simules métricas ni resultados. -
+No declares una optimización exitosa sin pruebas comparables. - No
+conviertas todo el proyecto cuando solo se necesita optimizar una
+sección. - Mantén siempre la implementación original. - Incluye pruebas
+automatizadas y pasos reproducibles. - Informa qué está terminado, qué
+falta y qué limitaciones existen. - No publiques cambios automáticamente
+en producción durante las primeras fases.
+
+Al terminar cada fase: 1. Ejecuta las pruebas. 2. Explica los
+resultados. 3. Documenta cómo iniciar el sistema. 4. Registra errores
+pendientes. 5. Espera la validación antes de avanzar a cambios de alto
+impacto.
+
+======================================================================
+15. DECISIONES QUE NO DEBEN CAMBIARSE
+======================================================================
+
+-   NOVA debe permitir varios lenguajes en un mismo proyecto y servidor.
+-   La aplicación debe comportarse como un único sistema integrado.
+-   El proyecto puede estar escrito principalmente en Python.
+-   NOVA debe poder optimizar una sección concreta sin convertir el
+    resto.
+-   La conversión o reimplementación debe basarse en evidencia de
+    rendimiento.
+-   La equivalencia funcional debe comprobarse mediante pruebas.
+-   La optimización debe ser reversible.
+-   El código original debe conservarse.
+-   La seguridad y el aislamiento son obligatorios.
+-   La plataforma debe crecer mediante adaptadores, no mediante una
+    arquitectura rígida limitada a dos lenguajes.
+
+======================================================================
+FIN DEL DOCUMENTO
+======================================================================

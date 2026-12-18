@@ -1,0 +1,6 @@
+{
+  "name": "NOVA — Optimización Multilenguaje y NOVA TURBO",
+  "description": "Plataforma de ejecución multilenguaje, optimización determinista sin IA obligatoria y aceleración integral de aplicaciones web con NOVA TURBO.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
