@@ -727,6 +727,7 @@ export default function PortalApp() {
   const [workflowExpanded, setWorkflowExpanded] = useState(false);
   const [expandedGuide, setExpandedGuide] = useState<string>('01');
   const [widgetExpanded, setWidgetExpanded] = useState<boolean>(false);
+  const [creatorOpen, setCreatorOpen] = useState<boolean>(false);
 
   // Sliding notch indicator refs
   const navTrackRef = useRef<HTMLDivElement | null>(null);
@@ -818,6 +819,7 @@ export default function PortalApp() {
         setWorkflowExpanded(false);
         setWidgetExpanded(false);
         setMobileMenuOpen(false);
+        setCreatorOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1608,8 +1610,38 @@ export default function PortalApp() {
         </section>
       </main>
 
-      <footer className="relative z-10 border-t border-slate-300/50 py-8 text-center text-xs text-slate-600 dark:border-slate-800/80 dark:text-slate-400">
-        A!!A Portal · Sitio estático portable preparado para GitHub Pages.
+      <footer className="relative z-10 border-t border-slate-300/50 py-10 text-center text-xs text-slate-600 dark:border-slate-800/80 dark:text-slate-400">
+        <div className="mx-auto flex max-w-6xl flex-col items-center gap-3 px-4">
+          <p>A!!A Portal · Sitio estático portable preparado para GitHub Pages.</p>
+          <div className="flex flex-col items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setCreatorOpen((v) => !v)}
+              aria-expanded={creatorOpen}
+              aria-controls="mbm-creator-panel"
+              className="touch-surface glass-panel inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-white/80 dark:text-slate-200 dark:hover:bg-slate-800/70"
+            >
+              <span>
+                Creado por <strong className="font-display font-bold tracking-wide text-slate-900 dark:text-white">MBM</strong>
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 text-blue-600 transition-transform duration-300 dark:text-blue-400 ${
+                  creatorOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+            {creatorOpen && (
+              <div
+                id="mbm-creator-panel"
+                className="glass-panel-strong panel-reveal rounded-2xl px-5 py-2.5 text-center"
+              >
+                <p className="font-display text-sm font-bold tracking-tight text-slate-900 dark:text-white">
+                  Marlon Baez Mendez
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
       </footer>
 
       {/* Expandable floating platform drawer / modal */}
