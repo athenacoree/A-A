@@ -214,13 +214,295 @@ export function defaultLanguageWeights(): LanguageWeights {
 // Ensure older local DB files get newer columns safely
 for (const alterSql of [
   'ALTER TABLE projects ADD COLUMN language_weights TEXT',
+  "ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-admin'",
   'ALTER TABLE dependency_findings ADD COLUMN rollback_spec TEXT',
   'ALTER TABLE dependency_findings ADD COLUMN install_status TEXT',
+  "ALTER TABLE audit_logs ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-admin'",
+  "ALTER TABLE security_events ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-admin'",
 ]) {
   try {
     db.exec(alterSql);
   } catch {
     // Column already exists
+  }
+}
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS audit_chain (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT UNIQUE NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    project_id TEXT,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS provider_connections (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    provider TEXT NOT NULL,
+    account_login TEXT NOT NULL,
+    account_avatar_url TEXT,
+    auth_mode TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    encrypted_token TEXT,
+    memory_ref TEXT,
+    key_version INTEGER,
+    status TEXT NOT NULL,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS managed_installations (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    connection_id TEXT,
+    repo_full_name TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    execution_mode TEXT NOT NULL,
+    detected_host TEXT NOT NULL,
+    verification_level TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    default_branch TEXT NOT NULL,
+    active_branch TEXT,
+    backup_branch TEXT,
+    pr_url TEXT,
+    public_url TEXT,
+    installed_version TEXT NOT NULL,
+    managed_hashes_json TEXT NOT NULL,
+    last_verified_at TEXT,
+    last_status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS operation_records (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    installation_id TEXT,
+    operation_type TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    permissions_json TEXT NOT NULL,
+    execution_target TEXT NOT NULL,
+    resource_estimate TEXT NOT NULL,
+    backup_ref TEXT,
+    user_confirmed INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS update_snapshots (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    installation_id TEXT NOT NULL,
+    from_version TEXT NOT NULL,
+    to_version TEXT NOT NULL,
+    previous_files_json TEXT NOT NULL,
+    compatibility_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS external_site_audits (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    target_url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    level TEXT NOT NULL,
+    measured_json TEXT NOT NULL,
+    estimates_json TEXT NOT NULL,
+    findings_json TEXT NOT NULL,
+    zip_path TEXT,
+    zip_token_hash TEXT,
+    zip_expires_at TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS benchmark_runs (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    project_id TEXT,
+    label TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    encoding TEXT NOT NULL,
+    raw_bytes INTEGER NOT NULL,
+    wire_bytes INTEGER NOT NULL,
+    p50_ms REAL NOT NULL,
+    p95_ms REAL NOT NULL,
+    p99_ms REAL NOT NULL,
+    samples_count INTEGER NOT NULL,
+    data_kind TEXT NOT NULL DEFAULT 'measured',
+    notes TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS automation_tasks (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    name TEXT NOT NULL,
+    task_kind TEXT NOT NULL,
+    execution_target TEXT NOT NULL,
+    interval_ms INTEGER,
+    cron_expr TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT,
+    last_status TEXT,
+    last_message TEXT,
+    config_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS system_backups (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local-admin',
+    label TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    sha256_checksum TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    row_counts_json TEXT NOT NULL,
+    recovery_verified INTEGER NOT NULL DEFAULT 0,
+    recovery_verified_at TEXT,
+    recovery_details TEXT,
+    created_at TEXT NOT NULL
+  );
+`);
+
+export const DEFAULT_OWNER_ID = 'local-admin';
+
+function computeAuditEntryHash(input: {
+  ownerId: string;
+  projectId: string | null;
+  actor: string;
+  action: string;
+  summary: string;
+  detailsJson: string;
+  prevHash: string;
+  createdAt: string;
+}): string {
+  const canonical = JSON.stringify([
+    input.prevHash,
+    input.createdAt,
+    input.ownerId,
+    input.projectId,
+    input.actor,
+    input.action,
+    input.summary,
+    input.detailsJson,
+  ]);
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+export function appendChainedAudit(input: {
+  id?: string;
+  ownerId?: string;
+  projectId?: string | null;
+  actor: string;
+  action: string;
+  summary: string;
+  details: string | Record<string, unknown>;
+  createdAt?: string;
+}): { id: string; entryHash: string; prevHash: string; createdAt: string } {
+  const ownerId = input.ownerId || DEFAULT_OWNER_ID;
+  const projectId = input.projectId ?? null;
+  const createdAt = input.createdAt || new Date().toISOString();
+  const id = input.id || `chn_${crypto.randomUUID().slice(0, 12)}`;
+  const detailsJson = typeof input.details === 'string' ? input.details : JSON.stringify(input.details);
+
+  const prevRow = db.prepare('SELECT entry_hash FROM audit_chain ORDER BY seq DESC LIMIT 1').get();
+  const prevHash = prevRow ? String(prevRow.entry_hash) : 'GENESIS_00000000000000000000000000000000';
+  const entryHash = computeAuditEntryHash({
+    ownerId,
+    projectId,
+    actor: input.actor,
+    action: input.action,
+    summary: input.summary,
+    detailsJson,
+    prevHash,
+    createdAt,
+  });
+
+  db.prepare(`
+    INSERT INTO audit_chain (id, owner_id, project_id, actor, action, summary, details_json, prev_hash, entry_hash, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, ownerId, projectId, input.actor, input.action, input.summary, detailsJson, prevHash, entryHash, createdAt);
+
+  return { id, entryHash, prevHash, createdAt };
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  totalEntries: number;
+  brokenAtSeq: number | null;
+  brokenId: string | null;
+  reason: string | null;
+  verifiedAt: string;
+}
+
+export function verifyAuditChain(): AuditChainVerification {
+  const rows = db.prepare('SELECT * FROM audit_chain ORDER BY seq ASC').all();
+  let expectedPrev = 'GENESIS_00000000000000000000000000000000';
+
+  for (const row of rows) {
+    const seq = Number(row.seq);
+    const id = String(row.id);
+    const prevHash = String(row.prev_hash);
+    if (prevHash !== expectedPrev) {
+      return {
+        valid: false,
+        totalEntries: rows.length,
+        brokenAtSeq: seq,
+        brokenId: id,
+        reason: `Ruptura de enlace hash en seq=${seq}: se esperaba ${expectedPrev.slice(0, 12)}... y se encontró ${prevHash.slice(0, 12)}...`,
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+    const recomputed = computeAuditEntryHash({
+      ownerId: String(row.owner_id),
+      projectId: row.project_id ? String(row.project_id) : null,
+      actor: String(row.actor),
+      action: String(row.action),
+      summary: String(row.summary),
+      detailsJson: String(row.details_json),
+      prevHash,
+      createdAt: String(row.created_at),
+    });
+    const storedHash = String(row.entry_hash);
+    if (recomputed !== storedHash) {
+      return {
+        valid: false,
+        totalEntries: rows.length,
+        brokenAtSeq: seq,
+        brokenId: id,
+        reason: `Alteración de contenido detectada en seq=${seq} (id=${id}).`,
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+    expectedPrev = storedHash;
+  }
+
+  return {
+    valid: true,
+    totalEntries: rows.length,
+    brokenAtSeq: null,
+    brokenId: null,
+    reason: null,
+    verifiedAt: new Date().toISOString(),
+  };
+}
+
+export function assertOwnerAccess(resourceOwnerId: string, requestOwnerId: string): void {
+  if (resourceOwnerId !== requestOwnerId) {
+    throw new Error('Acceso denegado: el recurso pertenece a otro usuario o ámbito.');
   }
 }
 
@@ -274,17 +556,21 @@ export function deleteProjectById(projectId: string): boolean {
   return true;
 }
 
-export function addAuditLog(entry: Omit<AuditEntry, 'id' | 'createdAt'>): AuditEntry {
+export function addAuditLog(
+  entry: Omit<AuditEntry, 'id' | 'createdAt'>,
+  ownerId = DEFAULT_OWNER_ID,
+): AuditEntry {
   const full: AuditEntry = {
     ...entry,
     id: `aud_${crypto.randomUUID().slice(0, 8)}`,
     createdAt: new Date().toISOString(),
   };
   db.prepare(`
-    INSERT INTO audit_logs (id, project_id, module_id, actor, action, summary, details, can_rollback, rollback_target_version_id, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO audit_logs (id, owner_id, project_id, module_id, actor, action, summary, details, can_rollback, rollback_target_version_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     full.id,
+    ownerId,
     full.projectId,
     full.moduleId,
     full.actor,
@@ -295,19 +581,32 @@ export function addAuditLog(entry: Omit<AuditEntry, 'id' | 'createdAt'>): AuditE
     full.rollbackTargetVersionId ?? null,
     full.createdAt,
   );
+  appendChainedAudit({
+    id: `chn_${full.id}`,
+    ownerId,
+    projectId: full.projectId,
+    actor: full.actor,
+    action: full.action,
+    summary: full.summary,
+    details: full.details,
+    createdAt: full.createdAt,
+  });
   return full;
 }
 
-export function addSecurityEvent(event: Omit<SecurityEvent, 'id' | 'createdAt'>): SecurityEvent {
+export function addSecurityEvent(
+  event: Omit<SecurityEvent, 'id' | 'createdAt'>,
+  ownerId = DEFAULT_OWNER_ID,
+): SecurityEvent {
   const full: SecurityEvent = {
     ...event,
     id: `sec_${crypto.randomUUID().slice(0, 8)}`,
     createdAt: new Date().toISOString(),
   };
   db.prepare(`
-    INSERT INTO security_events (id, severity, category, message, target, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(full.id, full.severity, full.category, full.message, full.target, full.createdAt);
+    INSERT INTO security_events (id, owner_id, severity, category, message, target, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(full.id, ownerId, full.severity, full.category, full.message, full.target, full.createdAt);
   return full;
 }
 

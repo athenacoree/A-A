@@ -5,6 +5,7 @@ import {
   FolderGit2,
   GitBranch,
   GitCompare,
+  Globe,
   History,
   KeyRound,
   LayoutDashboard,
@@ -14,12 +15,15 @@ import {
   Play,
   Rocket,
   Shield,
+  SlidersHorizontal,
   Sun,
   Unlock,
   X,
   Zap,
 } from 'lucide-react';
+import { AutoinstallView, OperationsSuiteView, PlatformsAndAuditView } from './components/AutoinstallAndOps.tsx';
 import { CompareDeployHistory } from './components/CompareDeployHistory.tsx';
+import { GuidedModeView } from './components/GuidedModeView.tsx';
 import { OverviewAndTurbo } from './components/OverviewAndTurbo.tsx';
 import { ProfilerAndOptimize } from './components/ProfilerAndOptimize.tsx';
 import { ProjectsAndArch } from './components/ProjectsAndArch.tsx';
@@ -47,7 +51,10 @@ type NavView =
   | 'comparador'
   | 'despliegues'
   | 'historial'
-  | 'seguridad';
+  | 'seguridad'
+  | 'autoinstall'
+  | 'plataformas'
+  | 'operaciones';
 
 const NAV_ITEMS: Array<{ id: NavView; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'inicio', label: 'Inicio', icon: LayoutDashboard },
@@ -60,12 +67,31 @@ const NAV_ITEMS: Array<{ id: NavView; label: string; icon: typeof LayoutDashboar
   { id: 'despliegues', label: 'Despliegues', icon: Rocket },
   { id: 'historial', label: 'Historial', icon: History },
   { id: 'seguridad', label: 'Lenguajes y Seguridad', icon: Shield },
+  { id: 'autoinstall', label: 'Autoinstall GitHub', icon: GitBranch },
+  { id: 'plataformas', label: 'Web y Plataformas', icon: Globe },
+  { id: 'operaciones', label: 'Benchmark y Ops', icon: SlidersHorizontal },
 ];
 
 export default function App() {
   const [view, setView] = useState<NavView>('inicio');
+  const [uiMode, setUiMode] = useState<'guiado' | 'avanzado'>(() => {
+    try {
+      return window.localStorage.getItem('nova_ui_mode') === 'guiado' ? 'guiado' : 'avanzado';
+    } catch {
+      return 'avanzado';
+    }
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [dark, setDark] = useState(true);
+
+  const toggleUiMode = (next: 'guiado' | 'avanzado') => {
+    setUiMode(next);
+    try {
+      window.localStorage.setItem('nova_ui_mode', next);
+    } catch {
+      // Ignore storage restrictions
+    }
+  };
 
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -638,21 +664,47 @@ export default function App() {
           </button>
         </div>
 
-        <div className="p-3 border-b border-slate-200 dark:border-slate-800">
-          <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1 px-1">
-            Proyecto Activo
-          </label>
-          <select
-            value={activeProject.id}
-            onChange={(e) => void refreshData(e.target.value)}
-            className="w-full px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 truncate"
-          >
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+        <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1 px-1">
+              Proyecto Activo
+            </label>
+            <select
+              value={activeProject.id}
+              onChange={(e) => void refreshData(e.target.value)}
+              className="w-full px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 truncate"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 dark:bg-slate-900 rounded-md">
+            <button
+              type="button"
+              onClick={() => toggleUiMode('guiado')}
+              className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap ${
+                uiMode === 'guiado'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Guiado
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleUiMode('avanzado')}
+              className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap ${
+                uiMode === 'avanzado'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              Avanzado
+            </button>
+          </div>
         </div>
 
         <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
@@ -767,7 +819,22 @@ export default function App() {
 
         {/* Active View Content */}
         <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {(view === 'inicio' || view === 'turbo') && (
+          {uiMode === 'guiado' && view === 'inicio' && (
+            <GuidedModeView
+              activeProject={activeProject}
+              busyAction={busyAction}
+              onRunProfile={handleRunProfile}
+              onRunWebOptimizer={() => handleRunWebOptimizer(false)}
+              onOpenAutoinstall={() => setView('autoinstall')}
+              onOpenSiteAudit={() => setView('plataformas')}
+              onSwitchToAdvanced={(target) => {
+                toggleUiMode('avanzado');
+                if (target) setView(target as NavView);
+              }}
+            />
+          )}
+
+          {((uiMode === 'avanzado' && view === 'inicio') || view === 'turbo') && (
             <OverviewAndTurbo
               mode={view}
               project={activeProject}
@@ -787,6 +854,16 @@ export default function App() {
               onRollbackModule={handleRollbackModule}
               onRefresh={() => refreshData(activeProject.id)}
             />
+          )}
+
+          {view === 'autoinstall' && (
+            <AutoinstallView adminToken={adminToken} onRequireAuth={() => setShowAuthModal(true)} />
+          )}
+
+          {view === 'plataformas' && <PlatformsAndAuditView />}
+
+          {view === 'operaciones' && (
+            <OperationsSuiteView adminToken={adminToken} onRequireAuth={() => setShowAuthModal(true)} />
           )}
 
           {(view === 'proyectos' || view === 'arquitectura') && (

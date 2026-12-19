@@ -18,12 +18,65 @@ import type {
 } from './src/types.ts';
 import {
   getAuthStatus,
+  getRequestOwnerId,
   loginAdmin,
   requireAdminAuth,
   revokeSessionToken,
   setupInitialAdmin,
   verifyAdminRequest,
 } from './server/auth.ts';
+import {
+  buildInstallTransparencyPlan,
+  checkUpdateCompatibilityAndDrift,
+  createUpdateSnapshotAndApply,
+  detectHostingFromEvidence,
+  executeAutoinstallPlan,
+  inspectGithubRepository,
+  listManagedInstallations,
+  listOperationRecords,
+  PLATFORM_CAPABILITY_MATRIX,
+  rollbackInstallationSnapshot,
+} from './server/autoinstall.ts';
+import {
+  clearOAuthCookie,
+  consumeGithubOAuthState,
+  createGithubAuthUrl,
+  exchangeGithubOAuthCode,
+  getActiveConnectionFromSession,
+  getConnectionTokenById,
+  getGithubOAuthConfigStatus,
+  GITHUB_PERMISSION_MATRIX,
+  isAllowedRequestOrigin,
+  listProviderConnections,
+  parseCookieHeader,
+  renderOAuthCallbackHtml,
+  revokeProviderConnection,
+  saveProviderConnection,
+  SESSION_COOKIE_NAME,
+  setOAuthCookie,
+  STATE_COOKIE_NAME,
+  type GithubOperationKey,
+} from './server/oauth.ts';
+import {
+  buildSecurityMonitorSnapshot,
+  createSystemBackup,
+  executeAutomationTask,
+  listAutomationTasks,
+  listBenchmarkRuns,
+  listSystemBackups,
+  recordMeasuredBenchmarkRun,
+  scanTextForSecrets,
+  toggleAutomationTask,
+  verifyBackupRecovery,
+} from './server/ops.ts';
+import { generateAllPlatformBundles, generatePlatformBundle } from './server/platformKit.ts';
+import {
+  AUDIT_LIMITS,
+  resolveAuditZipDownload,
+  runExternalSiteAudit,
+  sweepExpiredAuditTemps,
+} from './server/siteAuditor.ts';
+import { getVaultStatus } from './server/vault.ts';
 import {
   addAuditLog,
   addSecurityEvent,
@@ -39,6 +92,7 @@ import {
   NOVA_DATA_DIR,
   recordProfilerSample,
   seedReferenceProject,
+  verifyAuditChain,
 } from './server/db.ts';
 import { importProjectWorkspace } from './server/importer.ts';
 import {
@@ -81,6 +135,7 @@ import {
 seedReferenceProject();
 
 export const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 let activeHttpPort = PORT;
 let activeH2Port: number | null = null;
@@ -1667,6 +1722,478 @@ app.post('/api/console/exec', requireAdminAuth, async (req, res) => {
   }
 
   reply(false, `Comando no reconocido: '${cmdRaw}'. Escribe 'help' para ver la lista de comandos.`);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 1–5 Routes: Vault, Audit Chain, GitHub OAuth/App, Autoinstall,
+// 8-Platform Kit, Hardened Site Auditor, Benchmark, Security Monitor,
+// Automation & Backups/Recovery
+// ---------------------------------------------------------------------------
+
+// Periodic TTL sweep for temp audit files (unref keeps tests exiting cleanly)
+const auditSweepTimer = setInterval(() => {
+  try {
+    sweepExpiredAuditTemps();
+  } catch {
+    // Ignore transient sweep error
+  }
+}, 5 * 60 * 1000);
+auditSweepTimer.unref();
+
+// --- Phase 1: Vault & Hash-Chained Audit Integrity ---
+app.get('/api/security/vault-status', requireAdminAuth, (_req, res) => {
+  res.json(getVaultStatus());
+});
+
+app.get('/api/security/audit-chain/verify', requireAdminAuth, (_req, res) => {
+  res.json(verifyAuditChain());
+});
+
+// --- Phase 2: GitHub OAuth / App Popup Flow & Permission Matrix ---
+app.get('/api/oauth/github/status', (req, res) => {
+  const cfg = getGithubOAuthConfigStatus();
+  const ownerId = getRequestOwnerId(req);
+  const activeSession = getActiveConnectionFromSession(req);
+  const connections = listProviderConnections(ownerId);
+  res.json({
+    ...cfg,
+    permissionMatrix: GITHUB_PERMISSION_MATRIX,
+    connected: Boolean(activeSession),
+    activeAccount: activeSession
+      ? {
+          connectionId: activeSession.connectionId,
+          accountLogin: activeSession.accountLogin,
+          scopes: activeSession.scopes,
+        }
+      : null,
+    connections,
+  });
+});
+
+app.get('/api/oauth/github/url', (req, res) => {
+  try {
+    const opsParam = String(req.query.operations || 'read_repos');
+    const operations = opsParam
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean) as GithubOperationKey[];
+    const includePrivate = req.query.includePrivate === 'true';
+    const ownerId = getRequestOwnerId(req);
+    const { url, nonce, requestedScopes } = createGithubAuthUrl(ownerId, operations, includePrivate);
+    setOAuthCookie(res, STATE_COOKIE_NAME, nonce, { maxAgeSec: 600, path: '/auth/callback' });
+    res.json({ url, requestedScopes });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+async function handleGithubOAuthCallback(req: Request, res: Response): Promise<void> {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
+  const codeParam = typeof req.query.code === 'string' ? req.query.code : undefined;
+  const errorParam = typeof req.query.error === 'string' ? req.query.error : undefined;
+
+  clearOAuthCookie(res, STATE_COOKIE_NAME, '/auth/callback');
+
+  if (errorParam) {
+    res.status(400).send(renderOAuthCallbackHtml(false, `GitHub canceló la autorización: ${errorParam}`));
+    return;
+  }
+
+  const pending = consumeGithubOAuthState(stateParam, cookies[STATE_COOKIE_NAME]);
+  if (!pending || !codeParam) {
+    res.status(400).send(renderOAuthCallbackHtml(false, 'Estado CSRF inválido, expirado o reutilizado.'));
+    return;
+  }
+
+  try {
+    const exchanged = await exchangeGithubOAuthCode(codeParam);
+    const cfg = getGithubOAuthConfigStatus();
+    const saved = saveProviderConnection({
+      ownerId: pending.ownerId,
+      provider: 'github',
+      accountLogin: exchanged.accountLogin,
+      accountAvatarUrl: exchanged.accountAvatarUrl,
+      authMode: cfg.authMode === 'github_app' ? 'github_app' : 'oauth_app',
+      scopes: exchanged.grantedScopes.length > 0 ? exchanged.grantedScopes : pending.requestedScopes,
+      accessToken: exchanged.accessToken,
+    });
+    setOAuthCookie(res, SESSION_COOKIE_NAME, saved.sessionId, { maxAgeSec: 7 * 24 * 60 * 60, path: '/' });
+    res.send(renderOAuthCallbackHtml(true));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Fallo al intercambiar código OAuth.';
+    res.status(500).send(renderOAuthCallbackHtml(false, msg));
+  }
+}
+
+app.get('/auth/callback', (req, res) => {
+  void handleGithubOAuthCallback(req, res);
+});
+app.get('/auth/callback/', (req, res) => {
+  void handleGithubOAuthCallback(req, res);
+});
+
+app.post('/api/oauth/github/revoke/:connectionId', async (req, res) => {
+  // Enforce Origin check on cookie-authenticated mutations when Bearer admin is not provided
+  const hasAdminBearer = verifyAdminRequest(req).ok;
+  if (!hasAdminBearer && !isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Origen no autorizado para revocar sesión.' });
+    return;
+  }
+  const ownerId = getRequestOwnerId(req);
+  const result = await revokeProviderConnection(req.params.connectionId, ownerId);
+  clearOAuthCookie(res, SESSION_COOKIE_NAME, '/');
+  res.json(result);
+});
+
+// --- Phase 3: NOVA UNIVERSAL AUTOINSTALL & 3-Tier Detection ---
+app.get('/api/autoinstall/platforms', (_req, res) => {
+  res.json({
+    capabilities: PLATFORM_CAPABILITY_MATRIX,
+    permissionMatrix: GITHUB_PERMISSION_MATRIX,
+  });
+});
+
+app.get('/api/autoinstall/repos', async (req, res) => {
+  const conn = getActiveConnectionFromSession(req);
+  if (!conn) {
+    res.status(401).json({ error: 'Conecta tu cuenta de GitHub primero.' });
+    return;
+  }
+  try {
+    const ghRes = await fetch('https://api.github.com/user/repos?per_page=50&sort=updated', {
+      headers: {
+        Authorization: `Bearer ${conn.accessToken}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'NOVA-Studio/3.0',
+      },
+    });
+    if (!ghRes.ok) {
+      res.status(ghRes.status === 401 ? 401 : 500).json({
+        error: `GitHub rechazó listar repositorios (HTTP ${ghRes.status}).`,
+      });
+      return;
+    }
+    const repos = (await ghRes.json()) as Array<{
+      id: number;
+      full_name: string;
+      private: boolean;
+      default_branch: string;
+      html_url: string;
+      updated_at: string;
+    }>;
+    res.json({ repos });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/autoinstall/detect', async (req, res) => {
+  const { files, publicUrl, repoFullName } = req.body as {
+    files?: string[];
+    publicUrl?: string;
+    repoFullName?: string;
+  };
+  try {
+    const conn = getActiveConnectionFromSession(req);
+    if (repoFullName && conn) {
+      const [owner, repo] = repoFullName.split('/');
+      if (owner && repo) {
+        const inspected = await inspectGithubRepository({
+          owner,
+          repo,
+          accessToken: conn.accessToken,
+          publicUrl,
+        });
+        res.json(inspected);
+        return;
+      }
+    }
+    const detection = detectHostingFromEvidence({
+      files: Array.isArray(files) ? files : [],
+    });
+    res.json({ defaultBranch: 'main', isPrivate: false, files: files || [], detection });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/autoinstall/plan', (req, res) => {
+  const { mode, repoFullName, files, includeWorkflow, optimizeLevel } = req.body as {
+    mode?: 'fork' | 'existing_repo' | 'template_new';
+    repoFullName?: string;
+    files?: string[];
+    includeWorkflow?: boolean;
+    optimizeLevel?: 'analyze' | 'safe';
+  };
+  if (!mode || !repoFullName) {
+    res.status(400).json({ error: 'Debes indicar modalidad y repositorio.' });
+    return;
+  }
+  const detection = detectHostingFromEvidence({ files: Array.isArray(files) ? files : [] });
+  const plan = buildInstallTransparencyPlan({
+    mode,
+    repoFullName,
+    detection,
+    includeWorkflow: includeWorkflow !== false,
+    optimizeLevel: optimizeLevel === 'analyze' ? 'analyze' : 'safe',
+  });
+  res.json({ detection, plan });
+});
+
+app.post('/api/autoinstall/execute', async (req, res) => {
+  const hasAdminBearer = verifyAdminRequest(req).ok;
+  if (!hasAdminBearer && !isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Origen no autorizado.' });
+    return;
+  }
+  const ownerId = getRequestOwnerId(req);
+  const body = req.body as {
+    connectionId?: string;
+    mode?: 'fork' | 'existing_repo' | 'template_new';
+    repoFullName?: string;
+    files?: string[];
+    includeWorkflow?: boolean;
+    optimizeLevel?: 'analyze' | 'safe';
+    userConfirmed?: boolean;
+    newRepoPrivate?: boolean;
+  };
+  if (!body.userConfirmed) {
+    res.status(400).json({ error: 'Debes confirmar explícitamente la ficha de transparencia antes de ejecutar.' });
+    return;
+  }
+  const active = getActiveConnectionFromSession(req);
+  const byId = body.connectionId ? getConnectionTokenById(body.connectionId, ownerId) : null;
+  const creds = active ?? (byId ? { connectionId: body.connectionId!, ownerId, ...byId } : null);
+  if (!creds) {
+    res.status(401).json({ error: 'Conecta tu cuenta de GitHub antes de ejecutar la instalación.' });
+    return;
+  }
+  try {
+    const detection = detectHostingFromEvidence({ files: Array.isArray(body.files) ? body.files : [] });
+    const plan = buildInstallTransparencyPlan({
+      mode: body.mode || 'existing_repo',
+      repoFullName: body.repoFullName || 'owner/repo',
+      detection,
+      includeWorkflow: body.includeWorkflow !== false,
+      optimizeLevel: body.optimizeLevel === 'analyze' ? 'analyze' : 'safe',
+    });
+    const result = await executeAutoinstallPlan({
+      ownerId,
+      connectionId: creds.connectionId,
+      accessToken: creds.accessToken,
+      grantedScopes: creds.scopes,
+      plan,
+      detection,
+      userConfirmed: true,
+      newRepoPrivate: Boolean(body.newRepoPrivate),
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(msg.includes('permisos') ? 403 : 400).json({ error: msg });
+  }
+});
+
+app.get('/api/autoinstall/installations', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req);
+  res.json({
+    installations: listManagedInstallations(ownerId),
+    operations: listOperationRecords(ownerId),
+    connections: listProviderConnections(ownerId),
+  });
+});
+
+app.post('/api/autoinstall/installations/:id/check-update', requireAdminAuth, (req, res) => {
+  try {
+    const { currentFiles, targetVersion } = req.body as {
+      currentFiles?: Record<string, string>;
+      targetVersion?: string;
+    };
+    res.json(
+      checkUpdateCompatibilityAndDrift({
+        installationId: req.params.id,
+        ownerId: getRequestOwnerId(req),
+        currentRepoFileContents: currentFiles || {},
+        targetVersion,
+      }),
+    );
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/autoinstall/installations/:id/apply-update', requireAdminAuth, (req, res) => {
+  try {
+    const { toVersion, previousFiles, newHashes, compatibilityReport } = req.body as {
+      toVersion: string;
+      previousFiles: Record<string, string>;
+      newHashes: Record<string, string>;
+      compatibilityReport?: Record<string, unknown>;
+    };
+    res.json(
+      createUpdateSnapshotAndApply({
+        installationId: req.params.id,
+        ownerId: getRequestOwnerId(req),
+        toVersion: toVersion || '3.1.0',
+        previousFiles: previousFiles || {},
+        newHashes: newHashes || {},
+        compatibilityReport: compatibilityReport || {},
+      }),
+    );
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/autoinstall/snapshots/:snapshotId/rollback', requireAdminAuth, (req, res) => {
+  try {
+    res.json(rollbackInstallationSnapshot(req.params.snapshotId, getRequestOwnerId(req)));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// --- Phase 4: 8-Platform Kit & Hardened External Static Site Auditor ---
+app.get('/api/platforms/bundles', (req, res) => {
+  const stack = (typeof req.query.stack === 'string' ? req.query.stack : 'vite_react') as Parameters<
+    typeof generatePlatformBundle
+  >[1] extends { stack?: infer S }
+    ? S
+    : 'vite_react';
+  const projectName = typeof req.query.name === 'string' ? req.query.name : 'nova-app';
+  const single = typeof req.query.platform === 'string' ? req.query.platform : '';
+  if (single) {
+    try {
+      res.json(generatePlatformBundle(single as Parameters<typeof generatePlatformBundle>[0], { projectName, stack }));
+      return;
+    } catch {
+      res.status(400).json({ error: 'Plataforma inválida.' });
+      return;
+    }
+  }
+  res.json({
+    capabilities: PLATFORM_CAPABILITY_MATRIX,
+    bundles: generateAllPlatformBundles({ projectName, stack }),
+  });
+});
+
+app.post('/api/public-audit/site', async (req, res) => {
+  const rl = checkRateLimit(`site_audit:${req.ip || 'local'}`, 20);
+  if (!rl.allowed) {
+    res.status(429).json({ error: 'Demasiadas auditorías seguidas. Espera un momento.' });
+    return;
+  }
+  const { url, level } = req.body as { url?: string; level?: 'analyze' | 'safe' | 'advanced' };
+  if (!url || typeof url !== 'string') {
+    res.status(400).json({ error: 'Proporciona una URL válida (https://...).' });
+    return;
+  }
+  try {
+    const result = await runExternalSiteAudit({
+      url: url.trim(),
+      level: level === 'analyze' || level === 'advanced' ? level : 'safe',
+      ownerId: getRequestOwnerId(req),
+    });
+    res.json({ ...result, limits: AUDIT_LIMITS });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.get('/api/public-audit/download/:token', (req, res) => {
+  const resolved = resolveAuditZipDownload(req.params.token);
+  if (!resolved) {
+    res.status(404).json({ error: 'El paquete ZIP expiró o el enlace no es válido (TTL 15 min).' });
+    return;
+  }
+  res.download(resolved.filePath, `nova-optimized-${resolved.auditId}.zip`);
+});
+
+// --- Phase 5: Benchmark, Security Monitor, Automation, Backups & Recovery ---
+app.get('/api/benchmarks', requireAdminAuth, (req, res) => {
+  res.json({ runs: listBenchmarkRuns(getRequestOwnerId(req)) });
+});
+
+app.post('/api/benchmarks/run', requireAdminAuth, async (req, res) => {
+  const ownerId = getRequestOwnerId(req);
+  const { label, phase, projectId } = req.body as {
+    label?: string;
+    phase?: 'before' | 'after' | 'snapshot';
+    projectId?: string;
+  };
+  const targetUrl = `http://127.0.0.1:${activeHttpPort}/api/overview`;
+  const latencies: number[] = [];
+  let rawBytes = 0;
+  let wireBytes = 0;
+  let encoding = 'identity';
+
+  for (let i = 0; i < 6; i++) {
+    const t0 = process.hrtime.bigint();
+    const r = await fetch(targetUrl, { headers: { 'Accept-Encoding': 'br, gzip' } });
+    const buf = Buffer.from(await r.arrayBuffer());
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    latencies.push(Number(ms.toFixed(2)));
+    rawBytes = Number(r.headers.get('x-nova-raw-bytes') || buf.length);
+    wireBytes = Number(r.headers.get('x-nova-wire-bytes') || buf.length);
+    encoding = r.headers.get('content-encoding') || 'identity';
+  }
+
+  const run = recordMeasuredBenchmarkRun({
+    ownerId,
+    projectId: projectId ?? null,
+    label: label || 'Benchmark HTTP/1.1 real (/api/overview)',
+    phase: phase || 'snapshot',
+    protocol: 'HTTP/1.1',
+    encoding,
+    rawBytes,
+    wireBytes,
+    latenciesMs: latencies,
+  });
+  res.json(run);
+});
+
+app.get('/api/security-monitor', requireAdminAuth, (req, res) => {
+  res.json(buildSecurityMonitorSnapshot(getRequestOwnerId(req)));
+});
+
+app.post('/api/security-monitor/scan-text', requireAdminAuth, (req, res) => {
+  const { content } = req.body as { content?: string };
+  res.json({ findings: scanTextForSecrets(String(content || '')) });
+});
+
+app.get('/api/automation/tasks', requireAdminAuth, (req, res) => {
+  res.json({ tasks: listAutomationTasks(getRequestOwnerId(req)) });
+});
+
+app.post('/api/automation/tasks/:taskId/toggle', requireAdminAuth, (req, res) => {
+  const { enabled } = req.body as { enabled?: boolean };
+  res.json({ tasks: toggleAutomationTask(req.params.taskId, Boolean(enabled), getRequestOwnerId(req)) });
+});
+
+app.post('/api/automation/tasks/:taskId/run', requireAdminAuth, async (req, res) => {
+  try {
+    res.json(await executeAutomationTask(req.params.taskId, getRequestOwnerId(req)));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.get('/api/backups', requireAdminAuth, (req, res) => {
+  res.json({ backups: listSystemBackups(getRequestOwnerId(req)) });
+});
+
+app.post('/api/backups/create', requireAdminAuth, (req, res) => {
+  const { label } = req.body as { label?: string };
+  res.json(createSystemBackup(label || 'Respaldo manual NOVA', getRequestOwnerId(req)));
+});
+
+app.post('/api/backups/:backupId/verify-recovery', requireAdminAuth, (req, res) => {
+  try {
+    res.json(verifyBackupRecovery(req.params.backupId, getRequestOwnerId(req)));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+  }
 });
 
 // Structured Global JSON Error Handler (prevents stack trace leakage)

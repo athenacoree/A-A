@@ -17,6 +17,7 @@ const revokedJtis = new Set<string>();
 
 interface SessionPayload {
   sub: 'nova-admin';
+  ownerId?: string;
   jti: string;
   iat: number;
   exp: number;
@@ -96,10 +97,11 @@ export function getAuthStatus(): {
   };
 }
 
-export function issueAdminToken(): { token: string; expiresAt: string } {
+export function issueAdminToken(ownerId = 'local-admin'): { token: string; expiresAt: string } {
   const now = Date.now();
   const payload: SessionPayload = {
     sub: 'nova-admin',
+    ownerId,
     jti: crypto.randomUUID(),
     iat: now,
     exp: now + SESSION_TTL_MS,
@@ -108,6 +110,12 @@ export function issueAdminToken(): { token: string; expiresAt: string } {
     token: signToken(payload),
     expiresAt: new Date(payload.exp).toISOString(),
   };
+}
+
+export function getRequestOwnerId(req: express.Request): string {
+  const auth = verifyAdminRequest(req);
+  if (auth.ok && auth.payload?.ownerId) return auth.payload.ownerId;
+  return 'local-admin';
 }
 
 export function setupInitialAdmin(passcode: string): { token: string; expiresAt: string } {

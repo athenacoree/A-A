@@ -38,7 +38,20 @@ Definidas en `.env.example` (sin secretos en código):
 - `NOVA_ADMIN_PASSCODE`: Clave administrativa opcional por variable de entorno. Si se omite, la primera ejecución permite configurarla una sola vez desde `POST /api/auth/setup` (almacenada con hash `scrypt` con salt en SQLite).
 - `NOVA_SESSION_SECRET`: Secreto HMAC para tokens Bearer (si se omite, se genera aleatoriamente en memoria en cada arranque).
 - `NOVA_IMPORT_ROOT`: Directorio raíz adicional permitido para importaciones locales por ruta de servidor (además de `./imports` y `./workspaces`).
+- `NOVA_ENCRYPTION_KEY`: Clave maestra (recomendado 32 bytes base64/hex) para cifrar tokens en reposo con HKDF-SHA256 + AES-256-GCM. Sin esta variable se usa un respaldo efímero en memoria que se pierde al reiniciar.
+- `GITHUB_CLIENT_ID` y `GITHUB_CLIENT_SECRET`: Credenciales OAuth de GitHub (con `redirect_uri` exacto `<APP_URL>/auth/callback`) para NOVA UNIVERSAL AUTOINSTALL.
+- `GITHUB_APP_ID`, `GITHUB_APP_SLUG` y `NOVA_OFFICIAL_REPO`: Opcionales para integración GitHub App y origen de fork oficial.
 - `GEMINI_API_KEY`: Opcional; el motor determinista funciona al 100% sin IA.
+
+## NOVA Portal (GitHub Pages)
+
+El portal estático independiente se compila en `dist-portal/` con rutas relativas (`base: './'`):
+
+```bash
+npm run build:portal
+```
+
+Incluye el generador autónomo de workflows de GitHub Actions, la matriz verificable de 8 plataformas (GitHub Pages, GitHub Actions, Render, Docker, Netlify, Vercel, GitLab CI/CD y Cloudflare Pages) y un conector opcional a una instancia HTTPS de NOVA Studio para auditar URLs públicas con protección anti-SSRF.
 
 ## Pruebas automatizadas
 
@@ -46,7 +59,7 @@ Definidas en `.env.example` (sin secretos en código):
 npm test
 ```
 
-Ejecuta `tests/nova.test.ts` verificando:
+Ejecuta `tests/nova.test.ts` y `tests/phases.test.ts` verificando:
 1. Autenticación administrativa (`401` sin token, claim inicial `scrypt`, login, revocación en `/api/auth/logout`).
 2. Protección Anti-SSRF (IPs privadas/metadatos/CGNAT, IPv4-mapped IPv6, redirecciones HTTP y DNS rebinding).
 3. Confinamiento de rutas, bloqueo de symlinks y lista blanca de importación local.
@@ -55,3 +68,4 @@ Ejecuta `tests/nova.test.ts` verificando:
 6. **NOVA WEB OPTIMIZER**: conversión real PNG → WebP, preservación de subdirectorios y orden de `<script>` cuando existen scripts inline dependientes.
 7. Motor AST de Python: transpilación dinámica a Node.js ESM y C++17 `-O3` con validación de equivalencia frente al contrato original.
 8. Sustitución y rollback real en `requirements.txt` / `package.json`.
+9. Bóveda HKDF-SHA256 + AES-256-GCM, cadena `audit_chain` SHA-256, aislamiento por `owner_id`, matriz de permisos GitHub OAuth, autodetección de alojamiento en 3 niveles (`verificado`, `probable`, `desconocido`), validación sintáctica de las 8 plataformas, anti Zip-Slip, respaldos SQLite con verificación de recuperación y tareas de automatización.
