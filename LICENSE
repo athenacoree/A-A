@@ -1,0 +1,71 @@
+A!!A SOURCE-AVAILABLE LICENSE
+Version 1.0 — December 2026
+
+Copyright (c) 2026 A!!A Project. All rights reserved.
+
+This license applies to the source code and associated materials of A!!A
+(the "Software"), except where a file or component contains a separate
+license or notice.
+
+1. PERMITTED USE
+
+The copyright holder grants you a limited, non-exclusive, non-transferable,
+revocable permission to:
+
+- view, inspect, and download the Software;
+- use and test the Software for personal purposes;
+- use the Software internally within your own organization or business;
+- report bugs and submit feedback or suggestions to the project.
+
+2. RESTRICTIONS
+
+Unless you receive prior written permission from the copyright holder, you
+may not:
+
+- sell, resell, sublicense, rent, or otherwise commercially distribute the
+  Software or copies of it;
+- redistribute the Software, or modified copies of it, as a commercial
+  product or paid service;
+- sell or commercially distribute modified versions, forks, or derivative
+  copies of the Software;
+- create, market, or distribute a competing product substantially based on
+  the Software or its source code;
+- remove or alter copyright, attribution, or license notices.
+
+3. CONTRIBUTIONS
+
+Submitting a bug report, suggestion, or contribution does not transfer
+ownership of the Software. Any contribution you submit is provided on the
+understanding that it may be used, modified, and incorporated into A!!A.
+Separate written terms may apply to substantial contributions.
+
+4. OWNERSHIP
+
+The Software is licensed, not sold. No ownership, trademark, patent, or
+other intellectual-property rights are transferred to you by this license,
+except for the limited permissions expressly stated above.
+
+5. TERMINATION
+
+The permissions granted by this license terminate automatically if you
+materially violate its terms. Upon termination, you must stop using and
+distributing the Software and copies in your possession.
+
+6. NO WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. TO THE MAXIMUM
+EXTENT PERMITTED BY LAW, THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY
+CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.
+
+7. PERMISSION REQUESTS
+
+For permissions not granted by this license, contact the copyright holder
+through the official A!!A repository.
+
+IMPORTANT
+
+This is a custom source-available license. It is not an OSI-approved
+Open Source license. The Software is not offered under MIT, Apache-2.0,
+GPL, or another standard open-source license.
