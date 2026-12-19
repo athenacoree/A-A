@@ -1,22 +1,49 @@
 # Security Summary
 
-- **Autenticación administrativa obligatoria (`server/auth.ts`, `server.ts`, `src/App.tsx`)**: Se protegió todo endpoint administrativo, de mutación, diagnóstico, consola integrada, exportación y lectura de archivos locales (`/api/projects/:id/files*`, `/api/projects/:id/export`, `/api/console/exec`, `/api/projects/import`, `POST`/`PATCH`/`DELETE`) mediante tokens Bearer firmados con HMAC-SHA256. La clave maestra puede definirse por `NOVA_ADMIN_PASSCODE` o reclamarse una sola vez en primera ejecución (`POST /api/auth/setup`) usando hashing `scrypt` con sal única y comparación en tiempo constante (`crypto.timingSafeEqual`), con revocación explícita al cerrar sesión (`/api/auth/logout`). El token se mantiene únicamente en memoria de React sin persistirlo en `localStorage` ni `sessionStorage`.
-- **Confinamiento de rutas, enlaces simbólicos e importaciones (`server/security.ts`, `server/importer.ts`)**: `resolveSafePath` valida ausencia de bytes nulos, rechaza symlinks (`lstatSync().isSymbolicLink()`), exige prefijo canónico sobre `realpathSync` tanto para archivos existentes como para ancestros nuevos, e impide escapes por traversal o symlink en importaciones ZIP y lecturas del workspace. La importación por ruta local queda restringida por lista blanca a `NOVA_IMPORT_ROOT`, `./imports` y `./workspaces`. La descompresión ZIP impone topes de conteo (`200` entradas), tamaño individual (`2 MB`), tamaño total descomprimido (`16 MB`) y rechazo de entradas tipo symlink.
-- **Aislamiento real de subprocesos (`server/runtime.ts`)**: La ejecución de módulos de usuario se confina mediante `prlimit` (límites de CPU, tamaño de archivo, descriptores abiertos y core dumps) y entorno mínimo sanitizado sin secretos del proceso padre. Python 3 añade `resource.setrlimit` y un `sys.addaudithook` que bloquea escrituras en disco, ejecución de subprocesos y sockets salientes; Node.js 22 ejecuta bajo `--max-old-space-size=128 --permission --allow-fs-read=<dir-artefacto>`; C++17, Rust y Go compilan en sandboxes dedicados. Se incorporaron límites de pool LRU (`MAX_WORKERS = 16`), limpieza de buckets de rate limiting y tope de tamaño JSON diferenciado (`2 MB` general / `14 MB` importación).
-- **Protección Anti-SSRF reforzada (`server/security.ts`, `server/turbo.ts`)**: `ssrfSafeHeadProbe` siempre aplica validación previa de esquema (`http`/`https`), rechazo de credenciales embebidas, resolución DNS y bloqueo de rangos privados IPv4 (`10/8`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, CGNAT `100.64/10`, multicast/reservados), IPv6 (`::1`, `fc00::/7`, `fe80::/10`) y direcciones IPv4 mapeadas (`::ffff:127.0.0.1`). Fija la IP resuelta en la conexión (`lookup` pinning) para neutralizar *DNS rebinding* y revalida manualmente hasta 5 saltos `3xx`.
+This corrective audit hardened authentication, owner isolation, GitHub integration fidelity, autoinstall verification, external site auditing transparency, secret scanning coverage, and CI/CD reproducibility across NOVA Studio, NOVA TURBO, NOVA Portal, and NOVA UNIVERSAL AUTOINSTALL without removing any existing functionality or views.
+
+## Fixes Applied
+
+1. **Protected Reads & Owner Isolation**:
+   - Protected `GET /api/projects`, `GET /api/projects/:projectId`, `GET /api/projects/:projectId/frontend-diff`, and `GET /api/projects/:projectId/savings` with `requireAdminAuth` and `owner_id` filtering (`getAllProjects(ownerId)`, `getProjectByIdForOwner(projectId, ownerId)`).
+   - Scoped all project mutations, file reads, exports, diagnostics, fuzzing, load tests, and console commands by `owner_id`.
+   - Public invocation and preview routes allow unauthenticated access only for the seeded demo reference project (`py-commerce-engine` owned by `admin:primary`); all other projects require a matching Bearer owner.
+   - Redacted `securityEvents` and `recentNetworkProbes` from unauthenticated `GET /api/overview` responses.
+   - Removed the shared `'local-admin'` fallback identity: `getRequestOwnerId()` returns `string | null`, legacy project rows were migrated to `'admin:primary'`, `saveProviderConnection()` rejects `'local-admin'` and empty owners, and OAuth callbacks derive a unique `gh:<accountId>` identity when unauthenticated.
+2. **Bootstrap Setup Protection**:
+   - Protected first-admin initialization (`POST /api/auth/setup`) with `NOVA_BOOTSTRAP_TOKEN` (verified via constant-time hash comparison), minimum 8-character password enforcement, and automatic lock (`403`) on public/remote deployments when neither `NOVA_ADMIN_PASSCODE` nor `NOVA_BOOTSTRAP_TOKEN` is configured.
+3. **OAuth App vs. GitHub App Separation**:
+   - Reduced default OAuth scope for public repositories from `repo` to `public_repo`.
+   - Prevented reporting `authMode: 'github_app'` when `GITHUB_APP_PRIVATE_KEY` is missing (returns `githubAppPartialWarning`).
+   - Implemented real GitHub App RS256 JWT signing (`crypto.sign`) and server-side installation token issuance (`GET /api/github-app/installations` and `POST /api/github-app/installations/:installationId/token`) that stores the token encrypted in the vault without returning the raw token to the frontend.
+4. **Hardened Autoinstall Execution**:
+   - Added cryptographic confirmation binding (`approvedPlanHash` verified against `computePlanHash(plan)`), `idempotencyKey` deduplication against `operation_records`, and granular `stageLog` persistence.
+   - Fixed `fork` mode to wait for the base ref, create backup and install branches, write and verify every file + workflow via GitHub Contents API, and open a Pull Request.
+   - Updated `template_new` to use `POST /repos/:template/generate` when `NOVA_TEMPLATE_REPO` (or `templateRepo`) is configured, or commit real starter files (`README.md`, `index.html`, `.nova/config.json`, workflow) when no template repository is set.
+5. **Unified NOVA Portal & External Audit Contract**:
+   - Unified `POST /api/public-audit/site` response with `portal/PortalApp.tsx` (`totalBytes`, `potentialSavingsBytes`, `warnings`, `hostingTier`, `detectedHost`, `optimizationScope`, `optimizationScopeNote`, `analyzedResources`, `skippedResources`, `failedResources`, `downloadPath`).
+   - Added scoped CORS on `/api/public-audit/*` allowing `APP_URL`, `NOVA_PORTAL_ORIGINS`, and `https://*.github.io` without `Access-Control-Allow-Credentials`.
+   - Explicitly marked external HTML optimization as `optimizationScope: 'html_only'` and listed analyzed, skipped, and failed subresources with bounded anti-SSRF fetching.
+6. **Benchmarks, Secret Scanner & Audit Chain Honesty**:
+   - Expanded `POST /api/benchmarks/run` to default to 15 samples (5–50 configurable) with selectable targets (`overview`, `project_module`, `preview_original`, `preview_optimized`).
+   - Expanded `scanTextForSecrets()` from 4 to 9 patterns with explicit per-pattern limitations returned in `buildSecurityMonitorSnapshot()`.
+   - Clarified in code, UI, and documentation that `audit_chain` is a tamper-evident hash-chained SQLite log (**not** hardware-immutable).
+   - Added path confinement (`BACKUPS_DIR + path.sep`) in `verifyBackupRecovery()`.
+7. **Reproducible CI/CD**:
+   - Generated `package-lock.json` and validated `npm ci --legacy-peer-deps --dry-run` (required because `vite@8.4.4` declares `peerOptional esbuild@"^0.27.0 || ^0.28.0"` while `package.json` pins `esbuild@^0.25.0`).
+   - Updated `.github/workflows/ci.yml` and `.github/workflows/deploy-portal.yml` accordingly and ran read-only `npm audit --omit=dev` (0 vulnerabilities).
 
 ## PoC Verification
 
-- **Suite automatizada (`npm test` -> `tsx --test --test-force-exit tests/*.test.ts`)**: 8/8 pruebas superadas (0 fallos):
-  1. Rechazo `401` sin token en rutas protegidas, claim inicial único (`201` -> segundo intento `409`), login `200`, ejecución autenticada `200` y rechazo `401` tras revocar token en `/api/auth/logout`.
-  2. Bloqueo Anti-SSRF frente a `127.0.0.1`, `169.254.169.254`, `100.64.0.1`, `::ffff:127.0.0.1`, redirecciones `302` hacia rangos privados y simulación de *DNS rebinding*.
-  3. Bloqueo de traversal (`../etc/passwd`), bytes nulos, escape por enlace simbólico y rutas locales fuera de la lista blanca (`/etc`).
-  4. Bloqueo en vivo dentro del sandbox cuando código Python intenta `open('/tmp/...', 'w')` (interceptado por `sys.addaudithook`) y cuando código Node.js intenta `fs.readFileSync('/etc/passwd')` (interceptado por `--permission`).
-  5. Compresión real `br` y multiplexación HTTP/2 (`h2` ALPN sobre TLS) medidas en vivo con reducción real de bytes en socket.
-  6. `NOVA WEB OPTIMIZER`: conversión binaria real `.png` -> `.webp`, preservación de subdirectorios bajo `public-optimized/` y conservación estricta del orden de `<script>` sin añadir `defer` cuando existe un `<script>` inline dependiente.
-  7. Motor AST de Python (`server/engine.ts`): análisis `ast` y transpilación dinámica de una función de usuario arbitraria (`weighted_squares`) a Node.js ESM y C++17 `-O3`, superando 100% de las pruebas de equivalencia frente al código original.
-  8. Sustitución y reversión real en `requirements.txt` (`requests==2.28.1` -> `httpx>=0.27.0` -> `requests==2.28.1`) sin comentarios simulados.
-- **Verificación en vivo sobre servidor en ejecución (`127.0.0.1:3000` y `127.0.0.1:3001`)**:
-  - `POST /api/cache/clear` sin credenciales -> HTTP `401`; `GET /api/projects/py-commerce-engine/files` sin credenciales -> HTTP `401`.
-  - `GET /preview/py-commerce-engine/optimized/index.html` -> HTTP `200`, `Content-Encoding: gzip`, `668 -> 334` bytes en cable.
-  - Invocación sobre servidor HTTP/2 (`https://127.0.0.1:3001/api/projects/py-commerce-engine/invoke/mod_order_scoring`) -> `alpnProtocol: "h2"`, HTTP `200`, `Content-Encoding: br`, `304 -> 226` bytes en cable.
+- `GET /api/projects` without Bearer token -> `401 Unauthorized` (verified in `tests/nova.test.ts` and live smoke test).
+- `GET /api/projects/py-commerce-engine` without Bearer token -> `401 Unauthorized`.
+- `GET /api/overview` without Bearer token -> `200 OK` with `securityEvents: []`.
+- `POST /api/auth/setup` with `NODE_ENV=production` and no `NOVA_BOOTSTRAP_TOKEN` / `NOVA_ADMIN_PASSCODE` -> `403 Forbidden`.
+- `POST /api/auth/setup` with wrong `bootstrapToken` -> `403 Forbidden`; with password shorter than 8 chars -> `400 Bad Request`; with valid token and 8+ chars -> `201 Created`; second attempt -> `409 Conflict`.
+- `saveProviderConnection({ ownerId: 'local-admin', ... })` -> throws error rejecting shared identity.
+- `getGithubOAuthConfigStatus()` with `GITHUB_APP_ID` only -> `githubAppReady: false`, `authMode !== 'github_app'`, warning populated.
+- `createGithubAppJwt()` with ephemeral RSA-2048 key -> verified RS256 signature via `crypto.verify()`.
+- `executeAutoinstallPlan()` with mismatched `approvedPlanHash` -> rejected; with valid hash + `idempotencyKey` replay -> returns original `operationId` with zero duplicate writes; `fork` mode writes and verifies files via Contents API and opens PR.
+- `scanTextForSecrets()` -> detects expanded patterns and returns explicit limitations; `buildSecurityMonitorSnapshot()` states `NO inmutabilidad`.
+- `createSystemBackup()` + `verifyBackupRecovery()` -> `integrityCheck: 'ok'`, `checksumMatch: true`, `chainValid: true`.
+- Full automated suite (`tests/nova.test.ts` and `tests/phases.test.ts`), `npm run lint`, `npm run build`, and `npm run build:portal` executed and verified.

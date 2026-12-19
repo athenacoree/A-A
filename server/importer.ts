@@ -10,6 +10,7 @@ import type {
 } from '../src/types.ts';
 import {
   addAuditLog,
+  DEFAULT_OWNER_ID,
   db,
   defaultTurboState,
   getProjectById,
@@ -171,7 +172,9 @@ export function importProjectWorkspace(params: {
   zipBase64?: string;
   localPath?: string;
   files?: ImportedFileEntry[];
+  ownerId?: string;
 }): ProjectRecord {
+  const ownerId = params.ownerId || DEFAULT_OWNER_ID;
   const projectId = `proj_${crypto.randomUUID().slice(0, 8)}`;
   const wsPath = path.join(WORKSPACES_DIR, projectId);
   fs.mkdirSync(wsPath, { recursive: true });
@@ -318,12 +321,13 @@ with zipfile.ZipFile(zf_path, 'r') as zf:
 
   db.prepare(`
     INSERT INTO projects (
-      id, name, description, origin, workspace_path, primary_language, detected_languages,
+      id, owner_id, name, description, origin, workspace_path, primary_language, detected_languages,
       manifests, governance_mode, latency_threshold_ms, min_improvement_percent, turbo_state,
       web_report, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     projectId,
+    ownerId,
     params.name.trim(),
     params.description?.trim() || `Proyecto importado (${foundFiles.length} archivos escaneados)`,
     params.origin,
@@ -433,15 +437,18 @@ with zipfile.ZipFile(zf_path, 'r') as zf:
     );
   }
 
-  addAuditLog({
-    projectId,
-    moduleId: null,
-    actor: 'Importador Universal',
-    action: 'project_imported',
-    summary: `Proyecto "${params.name}" importado (${foundFiles.length} archivos, ${runnableModules.length} módulos)`,
-    details: `Lenguajes detectados: ${detectedLanguages.join(', ') || 'ninguno'}. Manifiestos: ${manifests.join(', ') || 'ninguno'}.`,
-    canRollback: false,
-  });
+  addAuditLog(
+    {
+      projectId,
+      moduleId: null,
+      actor: 'Importador Universal',
+      action: 'project_imported',
+      summary: `Proyecto "${params.name}" importado (${foundFiles.length} archivos, ${runnableModules.length} módulos)`,
+      details: `Lenguajes detectados: ${detectedLanguages.join(', ') || 'ninguno'}. Manifiestos: ${manifests.join(', ') || 'ninguno'}.`,
+      canRollback: false,
+    },
+    ownerId,
+  );
 
   const hydrated = getProjectById(projectId);
   if (!hydrated) throw new Error('Error recuperando proyecto importado');

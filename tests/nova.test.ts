@@ -70,13 +70,16 @@ describe('NOVA + NOVA TURBO Automated Verification Suite', () => {
     http.globalAgent.destroy();
   });
 
-  test('1. Admin Authentication & Session Revocation Enforced', async () => {
+  test('1. Admin Authentication, Bootstrap Lock, Protected Reads & Session Revocation Enforced', async () => {
     const prevEnvPass = process.env.NOVA_ADMIN_PASSCODE;
+    const prevBootstrap = process.env.NOVA_BOOTSTRAP_TOKEN;
+    const prevNodeEnv = process.env.NODE_ENV;
     const prevRow = db.prepare('SELECT passcode_hash, claimed_at FROM admin_config WHERE id = 1').get() as
       | { passcode_hash: string; claimed_at: string }
       | undefined;
 
     delete process.env.NOVA_ADMIN_PASSCODE;
+    delete process.env.NOVA_BOOTSTRAP_TOKEN;
     db.prepare('DELETE FROM admin_config WHERE id = 1').run();
 
     const server = await new Promise<http.Server>((resolve) => {
@@ -85,15 +88,51 @@ describe('NOVA + NOVA TURBO Automated Verification Suite', () => {
     const port = (server.address() as { port: number }).port;
 
     try {
-      // Unauthenticated mutating call must be rejected with 401
+      // Unauthenticated mutating call and project reads must be rejected with 401
       const unauthRes = await requestRaw(port, '/api/cache/clear', { method: 'POST' });
       assert.equal(unauthRes.status, 401);
+      const unauthProjects = await requestRaw(port, '/api/projects');
+      assert.equal(unauthProjects.status, 401);
+      const unauthProjDetail = await requestRaw(port, '/api/projects/py-commerce-engine');
+      assert.equal(unauthProjDetail.status, 401);
 
-      // First-run admin claim works once
-      const setupRes = await requestRaw(port, '/api/auth/setup', {
+      // Public overview must NOT leak securityEvents when unauthenticated
+      const pubOverview = await requestRaw(port, '/api/overview');
+      assert.equal(pubOverview.status, 200);
+      const ovJson = JSON.parse(pubOverview.body.toString('utf8')) as { securityEvents: unknown[] };
+      assert.deepEqual(ovJson.securityEvents, []);
+
+      // Public deployment without bootstrap token or admin passcode must block initial setup (403)
+      process.env.NODE_ENV = 'production';
+      const blockedSetup = await requestRaw(port, '/api/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: 'nova-secret-2026' }),
+      });
+      assert.equal(blockedSetup.status, 403);
+
+      // Bootstrap token required when configured (wrong/missing token -> 403)
+      process.env.NOVA_BOOTSTRAP_TOKEN = 'boot-secret-9988';
+      const wrongBoot = await requestRaw(port, '/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'nova-secret-2026', bootstrapToken: 'wrong' }),
+      });
+      assert.equal(wrongBoot.status, 403);
+
+      // Short passcode (< 8 chars) rejected (400)
+      const shortPass = await requestRaw(port, '/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: '123456', bootstrapToken: 'boot-secret-9988' }),
+      });
+      assert.equal(shortPass.status, 400);
+
+      // First-run admin claim works once with valid bootstrap token + 8+ char password
+      const setupRes = await requestRaw(port, '/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'nova-secret-2026', bootstrapToken: 'boot-secret-9988' }),
       });
       assert.equal(setupRes.status, 201);
       const setupJson = JSON.parse(setupRes.body.toString('utf8')) as { token: string };
@@ -103,7 +142,7 @@ describe('NOVA + NOVA TURBO Automated Verification Suite', () => {
       const secondSetup = await requestRaw(port, '/api/auth/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: 'attacker-pass' }),
+        body: JSON.stringify({ passcode: 'attacker-pass', bootstrapToken: 'boot-secret-9988' }),
       });
       assert.equal(secondSetup.status, 409);
 
@@ -123,7 +162,12 @@ describe('NOVA + NOVA TURBO Automated Verification Suite', () => {
       assert.equal(goodLogin.status, 200);
       const loginJson = JSON.parse(goodLogin.body.toString('utf8')) as { token: string };
 
-      // Authenticated admin action succeeds
+      // Authenticated GET /api/projects and admin action succeed
+      const authProjects = await requestRaw(port, '/api/projects', {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      assert.equal(authProjects.status, 200);
+
       const okClear = await requestRaw(port, '/api/cache/clear', {
         method: 'POST',
         headers: { Authorization: `Bearer ${loginJson.token}` },
@@ -154,6 +198,10 @@ describe('NOVA + NOVA TURBO Automated Verification Suite', () => {
         );
       }
       if (prevEnvPass !== undefined) process.env.NOVA_ADMIN_PASSCODE = prevEnvPass;
+      if (prevBootstrap === undefined) delete process.env.NOVA_BOOTSTRAP_TOKEN;
+      else process.env.NOVA_BOOTSTRAP_TOKEN = prevBootstrap;
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
     }
   });
 

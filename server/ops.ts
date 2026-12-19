@@ -119,19 +119,79 @@ export function listBenchmarkRuns(ownerId = DEFAULT_OWNER_ID, limit = 40) {
 // 2. NOVA Security Monitor (Unified Real Signals + Secret Scanner)
 // ---------------------------------------------------------------------------
 
-const SECRET_PATTERNS: Array<{ id: string; label: string; regex: RegExp }> = [
-  { id: 'github_pat', label: 'Posible token personal GitHub', regex: /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g },
-  { id: 'aws_key', label: 'Posible clave AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
-  { id: 'private_key', label: 'Bloque de clave privada PEM', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
-  { id: 'openai_like', label: 'Posible clave secreta sk-...', regex: /\bsk-[A-Za-z0-9]{24,}\b/g },
+export const SECRET_PATTERNS: Array<{
+  id: string;
+  label: string;
+  regex: RegExp;
+  limitation: string;
+}> = [
+  {
+    id: 'github_pat',
+    label: 'Posible token personal u OAuth de GitHub',
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/g,
+    limitation: 'Detecta prefijos estándar de GitHub; no detecta tokens truncados o codificados en base64.',
+  },
+  {
+    id: 'aws_access_key',
+    label: 'Posible clave AWS Access Key ID',
+    regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+    limitation: 'Solo identifica el ID público (AKIA/ASIA); una clave secreta AWS arbitraria de 40 caracteres sin contexto requiere revisión humana.',
+  },
+  {
+    id: 'google_api_key',
+    label: 'Posible clave API de Google',
+    regex: /\bAIza[0-9A-Za-z\-_]{35}\b/g,
+    limitation: 'Algunas claves de navegador son públicas por diseño si tienen restricción de dominio HTTP referrer.',
+  },
+  {
+    id: 'stripe_key',
+    label: 'Posible clave secreta o restringida de Stripe',
+    regex: /\b(?:sk_live|sk_test|rk_live|rk_test)_[0-9A-Za-z]{20,}\b/g,
+    limitation: 'Las claves de prueba (test) pueden generar alertas informativas; verifica si corresponden a sandbox.',
+  },
+  {
+    id: 'slack_token',
+    label: 'Posible token de Slack',
+    regex: /\bxox[baprs]-[0-9A-Za-z\-]{10,}\b/g,
+    limitation: 'Basado en prefijos históricos de Slack; no valida si el token sigue activo.',
+  },
+  {
+    id: 'openai_anthropic_key',
+    label: 'Posible clave API tipo sk- (LLM/SaaS)',
+    regex: /\bsk-(?:ant-)?[A-Za-z0-9_\-]{24,}\b/g,
+    limitation: 'Puede producir falsos positivos con identificadores sintéticos que empiecen por sk-.',
+  },
+  {
+    id: 'private_key',
+    label: 'Bloque de clave privada PEM',
+    regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g,
+    limitation: 'Detecta cabeceras PEM estándar; no inspecciona formatos binarios DER o PFX.',
+  },
+  {
+    id: 'jwt_token',
+    label: 'Posible JWT incrustado',
+    regex: /\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b/g,
+    limitation: 'Identifica JWT por estructura base64url; no distingue si está expirado o es un ejemplo de pruebas.',
+  },
+  {
+    id: 'generic_secret_assignment',
+    label: 'Asignación literal a password/secret/api_key',
+    regex: /\b(?:password|passwd|client_secret|api_secret|secret_key)\s*[:=]\s*["'][^"'\s]{10,}["']/gi,
+    limitation: 'Heurística básica: puede marcar placeholders largos o valores de ejemplo y no detecta nombres de variable no estándar.',
+  },
 ];
 
-export function scanTextForSecrets(text: string): Array<{ id: string; label: string; count: number }> {
-  const findings: Array<{ id: string; label: string; count: number }> = [];
+export function scanTextForSecrets(text: string): Array<{
+  id: string;
+  label: string;
+  count: number;
+  limitation: string;
+}> {
+  const findings: Array<{ id: string; label: string; count: number; limitation: string }> = [];
   for (const pat of SECRET_PATTERNS) {
     const matches = text.match(pat.regex);
     if (matches && matches.length > 0) {
-      findings.push({ id: pat.id, label: pat.label, count: matches.length });
+      findings.push({ id: pat.id, label: pat.label, count: matches.length, limitation: pat.limitation });
     }
   }
   return findings;
@@ -141,14 +201,14 @@ export function buildSecurityMonitorSnapshot(ownerId = DEFAULT_OWNER_ID) {
   const chain = verifyAuditChain();
   const vault = getVaultStatus();
   const connections = listProviderConnections(ownerId);
-  const events = getSecurityEvents(25);
+  const events = getSecurityEvents(25, ownerId);
 
   const alerts: Array<{ severity: 'high' | 'medium' | 'info'; area: string; title: string; action: string }> = [];
   if (!chain.valid) {
     alerts.push({
       severity: 'high',
       area: 'audit_chain',
-      title: `Cadena hash SHA-256 alterada en seq=${chain.brokenAtSeq}`,
+      title: `Cadena hash SHA-256 con alteración detectada en seq=${chain.brokenAtSeq}`,
       action: 'Revisa los registros de auditoría y restaura desde un backup verificado.',
     });
   }
@@ -173,6 +233,9 @@ export function buildSecurityMonitorSnapshot(ownerId = DEFAULT_OWNER_ID) {
 
   return {
     auditChain: chain,
+    auditChainGuaranteeNote:
+      'La cadena audit_chain ofrece detección de alteraciones (tamper-evident) dentro de SQLite, NO inmutabilidad física: alguien con escritura total en disco/DB podría recalcular toda la cadena si no exportas checkpoints externos.',
+    secretScannerLimitations: SECRET_PATTERNS.map((p) => ({ id: p.id, label: p.label, limitation: p.limitation })),
     vaultStatus: vault,
     connectionsCount: connections.filter((c) => c.status === 'active').length,
     recentEvents: events,
@@ -237,7 +300,10 @@ export function verifyBackupRecovery(backupId: string, ownerId = DEFAULT_OWNER_I
     .prepare('SELECT * FROM system_backups WHERE id = ? AND owner_id = ?')
     .get(backupId, ownerId);
   if (!row) throw new Error('Backup no encontrado.');
-  const filePath = String(row.file_path);
+  const filePath = path.resolve(String(row.file_path));
+  if (!filePath.startsWith(BACKUPS_DIR + path.sep)) {
+    throw new Error('Ruta de backup fuera del directorio permitido.');
+  }
   if (!fs.existsSync(filePath)) throw new Error('Archivo de backup inexistente en disco.');
 
   const currentChecksum = sha256File(filePath);

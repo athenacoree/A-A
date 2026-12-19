@@ -217,14 +217,24 @@ for (const alterSql of [
   "ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-admin'",
   'ALTER TABLE dependency_findings ADD COLUMN rollback_spec TEXT',
   'ALTER TABLE dependency_findings ADD COLUMN install_status TEXT',
-  "ALTER TABLE audit_logs ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-admin'",
-  "ALTER TABLE security_events ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'local-admin'",
+  "ALTER TABLE audit_logs ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'admin:primary'",
+  "ALTER TABLE security_events ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'admin:primary'",
+  'ALTER TABLE operation_records ADD COLUMN stage_log_json TEXT',
+  'ALTER TABLE operation_records ADD COLUMN idempotency_key TEXT',
+  'ALTER TABLE operation_records ADD COLUMN plan_hash TEXT',
 ]) {
   try {
     db.exec(alterSql);
   } catch {
     // Column already exists
   }
+}
+
+// Migrate legacy placeholder 'local-admin' reference project ownership without mixing OAuth users
+try {
+  db.prepare("UPDATE projects SET owner_id = 'admin:primary' WHERE owner_id = 'local-admin'").run();
+} catch {
+  // Ignore on fresh DB
 }
 
 db.exec(`
@@ -377,7 +387,12 @@ db.exec(`
   );
 `);
 
-export const DEFAULT_OWNER_ID = 'local-admin';
+export const DEFAULT_OWNER_ID = 'admin:primary';
+export const PRIMARY_ADMIN_OWNER_ID = 'admin:primary';
+
+// Note: audit_chain is a tamper-evident SHA-256 hash-chained log inside SQLite,
+// NOT hardware-enforced or externally immutable storage. Someone with full OS/DB write
+// access could rewrite the entire chain from genesis unless checkpoints are exported off-host.
 
 function computeAuditEntryHash(input: {
   ownerId: string;
@@ -542,13 +557,19 @@ export function seedSqlBenchItems(): void {
   }
 }
 
-export function deleteProjectById(projectId: string): boolean {
+export function deleteProjectById(projectId: string, ownerId?: string): boolean {
   if (projectId === 'py-commerce-engine') {
     throw new Error('El proyecto de referencia base no se puede eliminar; puedes reiniciarlo o importar otros.');
   }
-  const existing = db.prepare('SELECT workspace_path FROM projects WHERE id = ?').get(projectId);
+  const existing = ownerId
+    ? db.prepare('SELECT workspace_path FROM projects WHERE id = ? AND owner_id = ?').get(projectId, ownerId)
+    : db.prepare('SELECT workspace_path FROM projects WHERE id = ?').get(projectId);
   if (!existing) return false;
-  db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+  if (ownerId) {
+    db.prepare('DELETE FROM projects WHERE id = ? AND owner_id = ?').run(projectId, ownerId);
+  } else {
+    db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+  }
   const wsPath = path.join(WORKSPACES_DIR, projectId);
   const sbPath = path.join(SANDBOXES_DIR, projectId);
   if (fs.existsSync(wsPath)) fs.rmSync(wsPath, { recursive: true, force: true });
@@ -1186,8 +1207,10 @@ jsonschema==4.17.3
   });
 }
 
-export function getAllProjects(): ProjectRecord[] {
-  const rows = db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all();
+export function getAllProjects(ownerId?: string): ProjectRecord[] {
+  const rows = ownerId
+    ? db.prepare('SELECT * FROM projects WHERE owner_id = ? ORDER BY updated_at DESC').all(ownerId)
+    : db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all();
   return rows.map((row) => hydrateProject(row));
 }
 
@@ -1195,6 +1218,19 @@ export function getProjectById(projectId: string): ProjectRecord | null {
   const row = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
   if (!row) return null;
   return hydrateProject(row);
+}
+
+export function getProjectByIdForOwner(projectId: string, ownerId: string): ProjectRecord | null {
+  const row = db
+    .prepare('SELECT * FROM projects WHERE id = ? AND owner_id = ?')
+    .get(projectId, ownerId);
+  if (!row) return null;
+  return hydrateProject(row);
+}
+
+export function getProjectOwnerId(projectId: string): string | null {
+  const row = db.prepare('SELECT owner_id FROM projects WHERE id = ?').get(projectId);
+  return row?.owner_id ? String(row.owner_id) : null;
 }
 
 function hydrateProject(row: Record<string, unknown>): ProjectRecord {
@@ -1354,8 +1390,12 @@ export function getAuditLogs(projectId: string, limit = 100): AuditEntry[] {
   }));
 }
 
-export function getSecurityEvents(limit = 40): SecurityEvent[] {
-  const rows = db.prepare('SELECT * FROM security_events ORDER BY created_at DESC LIMIT ?').all(limit);
+export function getSecurityEvents(limit = 40, ownerId?: string): SecurityEvent[] {
+  const rows = ownerId
+    ? db
+        .prepare('SELECT * FROM security_events WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?')
+        .all(ownerId, limit)
+    : db.prepare('SELECT * FROM security_events ORDER BY created_at DESC LIMIT ?').all(limit);
   return rows.map((r) => ({
     id: String(r.id),
     severity: String(r.severity) as SecurityEvent['severity'],

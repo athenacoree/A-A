@@ -3,7 +3,6 @@ import type express from 'express';
 import {
   addSecurityEvent,
   appendChainedAudit,
-  DEFAULT_OWNER_ID,
   db,
 } from './db.ts';
 import {
@@ -45,9 +44,9 @@ export const GITHUB_PERMISSION_MATRIX: PermissionMatrixEntry[] = [
     operation: 'read_actions',
     label: 'Consultar estado de GitHub Actions',
     githubAppPermissions: ['Actions: read', 'Checks: read'],
-    oauthScopes: ['repo'],
+    oauthScopes: ['public_repo'],
     level: 'incremental',
-    whenDenied: 'Oculta el estado remoto de CI y muestra enlace directo a GitHub.',
+    whenDenied: 'Oculta el estado remoto de CI (requiere repo solo si el repositorio es privado).',
   },
   {
     operation: 'fork_repo',
@@ -166,37 +165,184 @@ export function isAllowedRequestOrigin(originHeader: string | undefined): boolea
   return originHeader === getExpectedOrigin();
 }
 
+export function getGithubAppPrivateKey(): string | null {
+  const raw = (process.env.GITHUB_APP_PRIVATE_KEY || '').trim();
+  if (!raw) return null;
+  const normalized = raw.includes('\\n') ? raw.replace(/\\n/g, '\n') : raw;
+  return normalized.includes('PRIVATE KEY') ? normalized : null;
+}
+
+export function getGithubAppConfig(): {
+  configured: boolean;
+  appId: string | null;
+  appSlug: string | null;
+  missingEnvVars: string[];
+} {
+  const appId = (process.env.GITHUB_APP_ID || '').trim() || null;
+  const appSlug = (process.env.GITHUB_APP_SLUG || '').trim() || null;
+  const privKey = getGithubAppPrivateKey();
+  const missing: string[] = [];
+  if (!appId) missing.push('GITHUB_APP_ID');
+  if (!privKey) missing.push('GITHUB_APP_PRIVATE_KEY');
+  return {
+    configured: Boolean(appId && privKey),
+    appId,
+    appSlug,
+    missingEnvVars: missing,
+  };
+}
+
+// Create a real RS256-signed GitHub App JWT (max 10 min lifetime per GitHub spec)
+export function createGithubAppJwt(nowSec = Math.floor(Date.now() / 1000)): string {
+  const appId = (process.env.GITHUB_APP_ID || '').trim();
+  const privateKeyPem = getGithubAppPrivateKey();
+  if (!appId || !privateKeyPem) {
+    throw new Error(
+      'GitHub App no está configurada realmente en el servidor (faltan GITHUB_APP_ID y GITHUB_APP_PRIVATE_KEY).',
+    );
+  }
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' }), 'utf8').toString('base64url');
+  const payload = Buffer.from(
+    JSON.stringify({
+      iat: nowSec - 60,
+      exp: nowSec + 540,
+      iss: appId,
+    }),
+    'utf8',
+  ).toString('base64url');
+  const signingInput = `${header}.${payload}`;
+  const signature = crypto.sign('RSA-SHA256', Buffer.from(signingInput, 'utf8'), privateKeyPem).toString('base64url');
+  return `${signingInput}.${signature}`;
+}
+
+export async function listGithubAppInstallations(
+  fetchFn: typeof fetch = fetch,
+): Promise<Array<{ id: number; accountLogin: string; accountType: string; targetType: string; permissions: Record<string, string> }>> {
+  const jwt = createGithubAppJwt();
+  const res = await fetchFn('https://api.github.com/app/installations', {
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'NOVA-Studio/3.0',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`No se pudieron listar instalaciones de GitHub App (HTTP ${res.status}).`);
+  }
+  const items = (await res.json()) as Array<{
+    id: number;
+    account?: { login?: string; type?: string };
+    target_type?: string;
+    permissions?: Record<string, string>;
+  }>;
+  return items.map((it) => ({
+    id: it.id,
+    accountLogin: it.account?.login || 'unknown',
+    accountType: it.account?.type || 'User',
+    targetType: it.target_type || 'User',
+    permissions: it.permissions || {},
+  }));
+}
+
+export async function createGithubAppInstallationToken(
+  installationId: number,
+  permissions?: Record<string, 'read' | 'write'>,
+  fetchFn: typeof fetch = fetch,
+): Promise<{
+  token: string;
+  expiresAt: string;
+  permissions: Record<string, string>;
+  repositorySelection: string;
+}> {
+  if (!Number.isInteger(installationId) || installationId <= 0) {
+    throw new Error('ID de instalación GitHub App inválido.');
+  }
+  const jwt = createGithubAppJwt();
+  const res = await fetchFn(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'NOVA-Studio/3.0',
+    },
+    body: JSON.stringify(permissions ? { permissions } : {}),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`GitHub rechazó emitir token de instalación (HTTP ${res.status}): ${errText.slice(0, 160)}`);
+  }
+  const json = (await res.json()) as {
+    token?: string;
+    expires_at?: string;
+    permissions?: Record<string, string>;
+    repository_selection?: string;
+  };
+  if (!json.token || !json.expires_at) {
+    throw new Error('GitHub no devolvió un token de instalación válido.');
+  }
+  return {
+    token: json.token,
+    expiresAt: json.expires_at,
+    permissions: json.permissions || {},
+    repositorySelection: json.repository_selection || 'selected',
+  };
+}
+
 export function getGithubOAuthConfigStatus(): {
   configured: boolean;
   authMode: 'github_app' | 'oauth_app' | 'unconfigured';
+  oauthAppReady: boolean;
+  githubAppReady: boolean;
+  githubAppPartialWarning: string | null;
   callbackUrl: string;
   officialRepo: string;
+  templateRepo: string;
   githubAppSlug: string | null;
   vaultStatus: ReturnType<typeof getVaultStatus>;
   missingEnvVars: string[];
+  missingGithubAppEnvVars: string[];
 } {
   const clientId = (process.env.GITHUB_CLIENT_ID || '').trim();
   const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
   const appId = (process.env.GITHUB_APP_ID || '').trim();
-  const appSlug = (process.env.GITHUB_APP_SLUG || '').trim() || null;
+  const appCfg = getGithubAppConfig();
   const officialRepo = (process.env.NOVA_OFFICIAL_REPO || '').trim();
+  const templateRepo = (process.env.NOVA_TEMPLATE_REPO || '').trim();
   const vaultStatus = getVaultStatus();
 
-  const missing: string[] = [];
-  if (!clientId) missing.push('GITHUB_CLIENT_ID');
-  if (!clientSecret) missing.push('GITHUB_CLIENT_SECRET');
+  const missingOAuth: string[] = [];
+  if (!clientId) missingOAuth.push('GITHUB_CLIENT_ID');
+  if (!clientSecret) missingOAuth.push('GITHUB_CLIENT_SECRET');
 
-  const configured = Boolean(clientId && clientSecret);
-  const authMode = configured ? (appId ? 'github_app' : 'oauth_app') : 'unconfigured';
+  const oauthAppReady = Boolean(clientId && clientSecret);
+  const githubAppReady = appCfg.configured;
+  const authMode: 'github_app' | 'oauth_app' | 'unconfigured' = githubAppReady
+    ? 'github_app'
+    : oauthAppReady
+      ? 'oauth_app'
+      : 'unconfigured';
+
+  const githubAppPartialWarning =
+    appId && !githubAppReady
+      ? 'GITHUB_APP_ID está definido pero falta GITHUB_APP_PRIVATE_KEY: GitHub App NO está activa; se usa OAuth App si está configurada.'
+      : null;
 
   return {
-    configured,
+    configured: oauthAppReady || githubAppReady,
     authMode,
+    oauthAppReady,
+    githubAppReady,
+    githubAppPartialWarning,
     callbackUrl: getGithubRedirectUri(),
     officialRepo,
-    githubAppSlug: appSlug,
+    templateRepo,
+    githubAppSlug: appCfg.appSlug,
     vaultStatus,
-    missingEnvVars: missing,
+    missingEnvVars: missingOAuth,
+    missingGithubAppEnvVars: appCfg.missingEnvVars,
   };
 }
 
@@ -237,7 +383,7 @@ export function hasRequiredScopes(grantedScopes: string[], required: string[]): 
 }
 
 export function createGithubAuthUrl(
-  ownerId: string,
+  ownerId: string | null,
   operations: GithubOperationKey[] = ['read_repos'],
   includePrivate = false,
 ): { url: string; state: string; nonce: string; requestedScopes: string[] } {
@@ -245,7 +391,7 @@ export function createGithubAuthUrl(
   const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
   if (!clientId || !clientSecret) {
     throw new Error(
-      'Integración GitHub no configurada en el servidor (faltan GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET).',
+      'Integración GitHub OAuth no configurada en el servidor (faltan GITHUB_CLIENT_ID y GITHUB_CLIENT_SECRET).',
     );
   }
 
@@ -262,9 +408,10 @@ export function createGithubAuthUrl(
   const requestedScopes = resolveScopesForOperations(operations, includePrivate);
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
+  // Empty string means derive unique ownerId from GitHub user identity on callback (never shared local-admin)
   pendingStates.set(state, {
     nonceHash: sha256Hex(nonce),
-    ownerId,
+    ownerId: ownerId || '',
     requestedScopes,
     expiresAt: now + STATE_TTL_MS,
   });
@@ -357,7 +504,7 @@ export function renderOAuthCallbackHtml(success: boolean, errorMessage?: string)
 }
 
 export function saveProviderConnection(input: {
-  ownerId?: string;
+  ownerId: string;
   provider: 'github';
   accountLogin: string;
   accountAvatarUrl?: string | null;
@@ -365,8 +512,11 @@ export function saveProviderConnection(input: {
   scopes: string[];
   accessToken: string;
   expiresAt?: string | null;
-}): { connectionId: string; sessionId: string; storageMode: string } {
-  const ownerId = input.ownerId || DEFAULT_OWNER_ID;
+}): { connectionId: string; sessionId: string; storageMode: string; ownerId: string } {
+  if (!input.ownerId || input.ownerId === 'local-admin') {
+    throw new Error('Se requiere una identidad de propietario única para guardar conexiones.');
+  }
+  const ownerId = input.ownerId;
   const nowIso = new Date().toISOString();
 
   // Reuse / update existing active connection for same owner + provider + account
@@ -448,7 +598,7 @@ export function saveProviderConnection(input: {
     details: { connectionId, authMode: input.authMode, scopes: input.scopes, storageMode: sealed.mode },
   });
 
-  return { connectionId, sessionId, storageMode: sealed.mode };
+  return { connectionId, sessionId, storageMode: sealed.mode, ownerId };
 }
 
 export interface PublicConnectionRecord {
@@ -466,7 +616,8 @@ export interface PublicConnectionRecord {
   updatedAt: string;
 }
 
-export function listProviderConnections(ownerId = DEFAULT_OWNER_ID): PublicConnectionRecord[] {
+export function listProviderConnections(ownerId: string): PublicConnectionRecord[] {
+  if (!ownerId) return [];
   const rows = db
     .prepare('SELECT * FROM provider_connections WHERE owner_id = ? ORDER BY updated_at DESC')
     .all(ownerId);
@@ -534,8 +685,9 @@ export function getActiveConnectionFromSession(req: express.Request): {
 
 export function getConnectionTokenById(
   connectionId: string,
-  ownerId = DEFAULT_OWNER_ID,
+  ownerId: string,
 ): { accountLogin: string; scopes: string[]; accessToken: string } | null {
+  if (!ownerId) return null;
   const row = db
     .prepare('SELECT * FROM provider_connections WHERE id = ? AND owner_id = ? AND status = ?')
     .get(connectionId, ownerId, 'active');
@@ -555,14 +707,17 @@ export function getConnectionTokenById(
 
 export async function revokeProviderConnection(
   connectionId: string,
-  ownerId = DEFAULT_OWNER_ID,
+  ownerId: string,
   fetchFn: typeof fetch = fetch,
 ): Promise<{ ok: boolean; remoteRevoked: boolean; note: string }> {
+  if (!ownerId) {
+    return { ok: false, remoteRevoked: false, note: 'Autenticación de propietario requerida.' };
+  }
   const row = db
     .prepare('SELECT * FROM provider_connections WHERE id = ? AND owner_id = ?')
     .get(connectionId, ownerId);
   if (!row) {
-    return { ok: false, remoteRevoked: false, note: 'Conexión no encontrada.' };
+    return { ok: false, remoteRevoked: false, note: 'Conexión no encontrada o pertenece a otro usuario.' };
   }
 
   let remoteRevoked = false;
@@ -641,6 +796,7 @@ export async function exchangeGithubOAuthCode(
 ): Promise<{
   accessToken: string;
   grantedScopes: string[];
+  accountId: string | null;
   accountLogin: string;
   accountAvatarUrl: string | null;
 }> {
@@ -688,7 +844,7 @@ export async function exchangeGithubOAuthCode(
   if (!userRes.ok) {
     throw new Error(`No se pudo verificar el perfil de GitHub (HTTP ${userRes.status}).`);
   }
-  const userJson = (await userRes.json()) as { login?: string; avatar_url?: string };
+  const userJson = (await userRes.json()) as { id?: number; login?: string; avatar_url?: string };
   const grantedScopes = (tokenJson.scope || '')
     .split(',')
     .map((s) => s.trim())
@@ -697,6 +853,7 @@ export async function exchangeGithubOAuthCode(
   return {
     accessToken: tokenJson.access_token,
     grantedScopes,
+    accountId: userJson.id ? String(userJson.id) : null,
     accountLogin: userJson.login || 'github-user',
     accountAvatarUrl: userJson.avatar_url ?? null,
   };

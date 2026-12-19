@@ -19,7 +19,9 @@ import type {
 import {
   getAuthStatus,
   getRequestOwnerId,
+  isLoopbackRequest,
   loginAdmin,
+  PRIMARY_ADMIN_OWNER_ID,
   requireAdminAuth,
   revokeSessionToken,
   setupInitialAdmin,
@@ -40,6 +42,7 @@ import {
 import {
   clearOAuthCookie,
   consumeGithubOAuthState,
+  createGithubAppInstallationToken,
   createGithubAuthUrl,
   exchangeGithubOAuthCode,
   getActiveConnectionFromSession,
@@ -47,6 +50,7 @@ import {
   getGithubOAuthConfigStatus,
   GITHUB_PERMISSION_MATRIX,
   isAllowedRequestOrigin,
+  listGithubAppInstallations,
   listProviderConnections,
   parseCookieHeader,
   renderOAuthCallbackHtml,
@@ -88,6 +92,8 @@ import {
   getAuditLogs,
   getProfilerSamples,
   getProjectById,
+  getProjectByIdForOwner,
+  getProjectOwnerId,
   getSecurityEvents,
   NOVA_DATA_DIR,
   recordProfilerSample,
@@ -241,12 +247,20 @@ app.post('/api/auth/setup', (req, res) => {
     return;
   }
   try {
-    const { passcode } = req.body as { passcode?: string };
-    const result = setupInitialAdmin(String(passcode || ''));
+    const { passcode, bootstrapToken } = req.body as { passcode?: string; bootstrapToken?: string };
+    const result = setupInitialAdmin(String(passcode || ''), {
+      bootstrapToken: typeof bootstrapToken === 'string' ? bootstrapToken : undefined,
+      isLoopback: isLoopbackRequest(req),
+    });
     res.status(201).json({ token: result.token, status: { ...getAuthStatus(), authenticated: true } });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const code = msg.includes('ya existe') || msg.includes('NOVA_ADMIN_PASSCODE') ? 409 : 400;
+    const code =
+      msg.includes('bloqueada') || msg.includes('bootstrap')
+        ? 403
+        : msg.includes('ya existe') || msg.includes('ya está configurada')
+          ? 409
+          : 400;
     res.status(code).json({ error: msg });
   }
 });
@@ -283,7 +297,9 @@ app.post('/api/auth/logout', (req, res) => {
 // Read-Only Overview & Project Metadata
 // ---------------------------------------------------------------------------
 
-app.get('/api/overview', (_req, res) => {
+app.get('/api/overview', (req, res) => {
+  const auth = verifyAdminRequest(req);
+  const ownerId = auth.ok ? auth.payload?.ownerId : undefined;
   const adapters = probeLanguageAdapters();
   const h2Active = Boolean(h2Server && h2Server.listening && activeH2Port);
   const overview: SystemOverview = {
@@ -300,20 +316,22 @@ app.get('/api/overview', (_req, res) => {
       workerPoolActiveCount: getWorkerPoolSize(),
     },
     cacheStats: novaCache.stats(),
-    securityEvents: getSecurityEvents(30),
-    recentNetworkProbes: getRecentNetworkProbes(),
+    securityEvents: auth.ok ? getSecurityEvents(30, ownerId) : [],
+    recentNetworkProbes: auth.ok ? getRecentNetworkProbes() : [],
   };
   res.json(overview);
 });
 
-app.get('/api/projects', (_req, res) => {
-  res.json(getAllProjects());
+app.get('/api/projects', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
+  res.json(getAllProjects(ownerId));
 });
 
-app.get('/api/projects/:projectId', (req, res) => {
-  const project = getProjectById(req.params.projectId);
+app.get('/api/projects/:projectId', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos de acceso.' });
     return;
   }
   res.json({
@@ -341,7 +359,8 @@ app.post('/api/projects/import', requireAdminAuth, (req, res) => {
       res.status(400).json({ error: 'El nombre del proyecto es obligatorio.' });
       return;
     }
-    const project = importProjectWorkspace({ name, description, origin, zipBase64, localPath, files });
+    const ownerId = getRequestOwnerId(req)!;
+    const project = importProjectWorkspace({ name, description, origin, zipBase64, localPath, files, ownerId });
     res.status(201).json(project);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -349,9 +368,10 @@ app.post('/api/projects/import', requireAdminAuth, (req, res) => {
 });
 
 app.patch('/api/projects/:projectId/turbo', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const { turboState, governanceMode, latencyThresholdMs, minImprovementPercent } = req.body as {
@@ -394,9 +414,10 @@ app.patch('/api/projects/:projectId/turbo', requireAdminAuth, (req, res) => {
 });
 
 app.post('/api/projects/:projectId/profile', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const runsPerModule = Math.min(8, Math.max(1, Number((req.body as { runs?: number })?.runs ?? 3)));
@@ -552,7 +573,8 @@ function rawHttp2Wave(port: number, pathStr: string, concurrency: number, header
 
 // Real HTTP/1.1 vs HTTP/2 + Brotli + Coalescing + Cache benchmark measuring real socket wire bytes
 app.post('/api/projects/:projectId/turbo/http-bench', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project || project.modules.length === 0) {
     res.status(404).json({ error: 'Proyecto o módulos no encontrados' });
     return;
@@ -786,8 +808,35 @@ async function executeModuleRequest(opts: {
   }
 }
 
+// Access check for module invocation & preview: public only for demo reference project, owner-scoped for all others
+function canAccessProjectPubliclyOrAsOwner(projectId: string, headers: Record<string, string | string[] | undefined>): {
+  allowed: boolean;
+  status: number;
+  error?: string;
+} {
+  const owner = getProjectOwnerId(projectId);
+  if (!owner) return { allowed: false, status: 404, error: 'Proyecto no encontrado' };
+  if (projectId === 'py-commerce-engine' && owner === PRIMARY_ADMIN_OWNER_ID) {
+    return { allowed: true, status: 200 };
+  }
+  const fakeReq = { headers } as unknown as Request;
+  const auth = verifyAdminRequest(fakeReq);
+  if (!auth.ok || !auth.payload?.ownerId) {
+    return { allowed: false, status: 401, error: 'Autenticación requerida para acceder a este proyecto privado.' };
+  }
+  if (auth.payload.ownerId !== owner) {
+    return { allowed: false, status: 403, error: 'Acceso denegado: el proyecto pertenece a otro usuario.' };
+  }
+  return { allowed: true, status: 200 };
+}
+
 // Real module endpoint routed through NOVA HTTP, NOVA CACHE, NOVA SHIELD, and NOVA BRIDGE
 app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
+  const access = canAccessProjectPubliclyOrAsOwner(req.params.projectId, req.headers);
+  if (!access.allowed) {
+    res.status(access.status).json({ error: access.error });
+    return;
+  }
   const result = await executeModuleRequest({
     projectId: req.params.projectId,
     moduleId: req.params.moduleId,
@@ -803,19 +852,21 @@ app.all('/api/projects/:projectId/invoke/:moduleId', async (req, res) => {
 });
 
 app.post('/api/projects/:projectId/analyze', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const created = generateDeterministicProposals(project);
-  res.json({ created, project: getProjectById(project.id) });
+  res.json({ created, project: getProjectByIdForOwner(project.id, ownerId) });
 });
 
 app.post('/api/projects/:projectId/proposals/:proposalId/prepare', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const prop = project.proposals.find((p) => p.id === req.params.proposalId);
@@ -839,9 +890,10 @@ app.post('/api/projects/:projectId/proposals/:proposalId/prepare', requireAdminA
 });
 
 app.post('/api/projects/:projectId/proposals/batch', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const { proposalIds } = req.body as { proposalIds?: string[] };
@@ -852,16 +904,17 @@ app.post('/api/projects/:projectId/proposals/batch', requireAdminAuth, async (re
 
   try {
     const batch = await runParallelBatchOptimization(project, targetIds);
-    res.json({ ...batch, project: getProjectById(project.id) });
+    res.json({ ...batch, project: getProjectByIdForOwner(project.id, ownerId) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/projects/:projectId/modules/:moduleId/deploy', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const mod = project.modules.find((m) => m.id === req.params.moduleId);
@@ -967,9 +1020,10 @@ app.post('/api/projects/:projectId/modules/:moduleId/deploy', requireAdminAuth, 
 });
 
 app.post('/api/projects/:projectId/modules/:moduleId/rollback', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const mod = project.modules.find((m) => m.id === req.params.moduleId);
@@ -1021,9 +1075,10 @@ app.post('/api/projects/:projectId/modules/:moduleId/rollback', requireAdminAuth
 });
 
 app.post('/api/projects/:projectId/modules/:moduleId/update-source', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const mod = project.modules.find((m) => m.id === req.params.moduleId);
@@ -1039,16 +1094,17 @@ app.post('/api/projects/:projectId/modules/:moduleId/update-source', requireAdmi
   try {
     const watchResult = await updateOriginalSourceAndWatchCompatibility(project, mod, sourceCode);
     novaCache.invalidateByTag(mod.id);
-    res.json({ ...watchResult, project: getProjectById(project.id) });
+    res.json({ ...watchResult, project: getProjectByIdForOwner(project.id, ownerId) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/projects/:projectId/dependencies/:depId/apply', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const dep = project.dependencies.find((d) => d.id === req.params.depId);
@@ -1058,16 +1114,17 @@ app.post('/api/projects/:projectId/dependencies/:depId/apply', requireAdminAuth,
   }
   try {
     const swapResult = await applyDependencyRecommendation(project, dep);
-    res.json({ ...swapResult, project: getProjectById(project.id) });
+    res.json({ ...swapResult, project: getProjectByIdForOwner(project.id, ownerId) });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/projects/:projectId/web-optimizer', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const apply = Boolean((req.body as { apply?: boolean })?.apply);
@@ -1095,18 +1152,20 @@ app.post('/api/cache/clear', requireAdminAuth, (_req, res) => {
 });
 
 app.get('/api/projects/:projectId/files', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   res.json({ files: listWorkspaceFiles(project) });
 });
 
 app.get('/api/projects/:projectId/files/content', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const relPath = String(req.query.path || '');
@@ -1123,15 +1182,16 @@ app.get('/api/projects/:projectId/files/content', requireAdminAuth, (req, res) =
 
 app.delete('/api/projects/:projectId', requireAdminAuth, (req, res) => {
   try {
-    const project = getProjectById(req.params.projectId);
+    const ownerId = getRequestOwnerId(req)!;
+    const project = getProjectByIdForOwner(req.params.projectId, ownerId);
     if (!project) {
-      res.status(404).json({ error: 'Proyecto no encontrado' });
+      res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
       return;
     }
     for (const m of project.modules) {
       for (const v of m.versions) invalidateWorker(v.id);
     }
-    deleteProjectById(req.params.projectId);
+    deleteProjectById(req.params.projectId, ownerId);
     novaCache.invalidateByTag(req.params.projectId);
     res.json({ deleted: true });
   } catch (err) {
@@ -1140,9 +1200,10 @@ app.delete('/api/projects/:projectId', requireAdminAuth, (req, res) => {
 });
 
 app.patch('/api/projects/:projectId/weights', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const incoming = req.body as Partial<LanguageWeights>;
@@ -1165,13 +1226,14 @@ app.patch('/api/projects/:projectId/weights', requireAdminAuth, (req, res) => {
     details: `Velocidad ${merged.speed} · Concurrencia ${merged.concurrency} · Memoria ${merged.memory} · Compatibilidad ${merged.compatibility} · Mantenimiento ${merged.maintainability}`,
     canRollback: false,
   });
-  res.json({ project: getProjectById(project.id) });
+  res.json({ project: getProjectByIdForOwner(project.id, ownerId) });
 });
 
 app.post('/api/projects/:projectId/security/scan', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const findings = scanProjectSecurity(project);
@@ -1179,9 +1241,10 @@ app.post('/api/projects/:projectId/security/scan', requireAdminAuth, (req, res) 
 });
 
 app.post('/api/projects/:projectId/modules/:moduleId/fuzz', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   try {
@@ -1193,16 +1256,23 @@ app.post('/api/projects/:projectId/modules/:moduleId/fuzz', requireAdminAuth, as
 });
 
 app.post('/api/projects/:projectId/policy-cycle', requireAdminAuth, async (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
+  if (!project) {
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
+    return;
+  }
   try {
     const summary = await runAutonomousPolicyCycle(req.params.projectId);
-    res.json({ summary, project: getProjectById(req.params.projectId) });
+    res.json({ summary, project: getProjectByIdForOwner(req.params.projectId, ownerId) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.post('/api/projects/:projectId/load-test', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project || project.modules.length === 0) {
     res.status(404).json({ error: 'Proyecto o módulos no encontrados' });
     return;
@@ -1271,9 +1341,10 @@ app.post('/api/projects/:projectId/load-test', requireAdminAuth, async (req, res
 });
 
 app.get('/api/projects/:projectId/export', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const payload = {
@@ -1304,28 +1375,31 @@ app.get('/api/projects/:projectId/export', requireAdminAuth, (req, res) => {
   res.send(JSON.stringify(payload, null, 2));
 });
 
-app.get('/api/projects/:projectId/frontend-diff', (req, res) => {
-  const project = getProjectById(req.params.projectId);
+app.get('/api/projects/:projectId/frontend-diff', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   res.json({ diffs: getFrontendAssetDiff(project) });
 });
 
-app.get('/api/projects/:projectId/savings', (req, res) => {
-  const project = getProjectById(req.params.projectId);
+app.get('/api/projects/:projectId/savings', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   res.json(calculateProjectSavings(project));
 });
 
 app.post('/api/projects/:projectId/cache/layers-diag', requireAdminAuth, (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   res.json(runMultiLayerCacheDiagnostics(project));
@@ -1429,6 +1503,11 @@ function servePreviewAsset(
   req: Request,
   res: Response,
 ) {
+  const access = canAccessProjectPubliclyOrAsOwner(projectId, req.headers);
+  if (!access.allowed) {
+    res.status(access.status).send(access.error || 'Acceso denegado');
+    return;
+  }
   const result = resolvePreviewPayload(
     projectId,
     variant,
@@ -1526,9 +1605,10 @@ async function fetchFullPageOverHttp(
 }
 
 app.post('/api/projects/:projectId/preview-compare', requireAdminAuth, async (req, res) => {
-  const project = getProjectById(req.params.projectId);
+  const ownerId = getRequestOwnerId(req)!;
+  const project = getProjectByIdForOwner(req.params.projectId, ownerId);
   if (!project) {
-    res.status(404).json({ error: 'Proyecto no encontrado' });
+    res.status(404).json({ error: 'Proyecto no encontrado o sin permisos.' });
     return;
   }
   const rep = runWebOptimizer(project, true);
@@ -1581,7 +1661,10 @@ app.post('/api/console/exec', requireAdminAuth, async (req, res) => {
   const parts = cmdRaw.split(/\s+/);
   const verb = parts[0].toLowerCase();
   const arg = parts.slice(1).join(' ');
-  const project = getProjectById(projectId || 'py-commerce-engine') ?? getAllProjects()[0];
+  const ownerId = getRequestOwnerId(req)!;
+  const project = projectId
+    ? getProjectByIdForOwner(projectId, ownerId)
+    : getAllProjects(ownerId)[0] ?? null;
 
   const reply = (ok: boolean, output: string) => {
     const out: ConsoleCommandResult = { command: cmdRaw, ok, output, executedAt };
@@ -1749,12 +1832,21 @@ app.get('/api/security/audit-chain/verify', requireAdminAuth, (_req, res) => {
   res.json(verifyAuditChain());
 });
 
+// Resolve owner identity strictly from authenticated Admin Bearer OR user's own OAuth session cookie
+function resolveGithubOwnerId(req: Request): string | null {
+  const adminOwner = getRequestOwnerId(req);
+  if (adminOwner) return adminOwner;
+  const sessionConn = getActiveConnectionFromSession(req);
+  if (sessionConn?.ownerId) return sessionConn.ownerId;
+  return null;
+}
+
 // --- Phase 2: GitHub OAuth / App Popup Flow & Permission Matrix ---
 app.get('/api/oauth/github/status', (req, res) => {
   const cfg = getGithubOAuthConfigStatus();
-  const ownerId = getRequestOwnerId(req);
   const activeSession = getActiveConnectionFromSession(req);
-  const connections = listProviderConnections(ownerId);
+  const ownerId = resolveGithubOwnerId(req);
+  const connections = ownerId ? listProviderConnections(ownerId) : [];
   res.json({
     ...cfg,
     permissionMatrix: GITHUB_PERMISSION_MATRIX,
@@ -1778,10 +1870,50 @@ app.get('/api/oauth/github/url', (req, res) => {
       .map((s) => s.trim())
       .filter(Boolean) as GithubOperationKey[];
     const includePrivate = req.query.includePrivate === 'true';
-    const ownerId = getRequestOwnerId(req);
+    const ownerId = resolveGithubOwnerId(req);
     const { url, nonce, requestedScopes } = createGithubAuthUrl(ownerId, operations, includePrivate);
     setOAuthCookie(res, STATE_COOKIE_NAME, nonce, { maxAgeSec: 600, path: '/auth/callback' });
     res.json({ url, requestedScopes });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Admin-only real GitHub App installation discovery & server-side token issuance (never exposes raw token)
+app.get('/api/github-app/installations', requireAdminAuth, async (_req, res) => {
+  try {
+    const installations = await listGithubAppInstallations();
+    res.json({ installations });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.post('/api/github-app/installations/:installationId/token', requireAdminAuth, async (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
+  const installationId = Number(req.params.installationId);
+  try {
+    const { permissions, accountLogin } = (req.body || {}) as {
+      permissions?: Record<string, 'read' | 'write'>;
+      accountLogin?: string;
+    };
+    const issued = await createGithubAppInstallationToken(installationId, permissions);
+    const scopeKeys = Object.entries(issued.permissions).map(([k, v]) => `${k}:${v}`);
+    const saved = saveProviderConnection({
+      ownerId,
+      provider: 'github',
+      accountLogin: accountLogin || `app-install-${installationId}`,
+      authMode: 'github_app',
+      scopes: scopeKeys,
+      accessToken: issued.token,
+    });
+    res.status(201).json({
+      connectionId: saved.connectionId,
+      expiresAt: issued.expiresAt,
+      permissions: issued.permissions,
+      repositorySelection: issued.repositorySelection,
+      storageMode: saved.storageMode,
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -1808,13 +1940,14 @@ async function handleGithubOAuthCallback(req: Request, res: Response): Promise<v
 
   try {
     const exchanged = await exchangeGithubOAuthCode(codeParam);
-    const cfg = getGithubOAuthConfigStatus();
+    const ownerId =
+      pending.ownerId || (exchanged.accountId ? `gh:${exchanged.accountId}` : `gh:${exchanged.accountLogin}`);
     const saved = saveProviderConnection({
-      ownerId: pending.ownerId,
+      ownerId,
       provider: 'github',
       accountLogin: exchanged.accountLogin,
       accountAvatarUrl: exchanged.accountAvatarUrl,
-      authMode: cfg.authMode === 'github_app' ? 'github_app' : 'oauth_app',
+      authMode: 'oauth_app',
       scopes: exchanged.grantedScopes.length > 0 ? exchanged.grantedScopes : pending.requestedScopes,
       accessToken: exchanged.accessToken,
     });
@@ -1840,10 +1973,18 @@ app.post('/api/oauth/github/revoke/:connectionId', async (req, res) => {
     res.status(403).json({ error: 'Origen no autorizado para revocar sesión.' });
     return;
   }
-  const ownerId = getRequestOwnerId(req);
-  const result = await revokeProviderConnection(req.params.connectionId, ownerId);
-  clearOAuthCookie(res, SESSION_COOKIE_NAME, '/');
-  res.json(result);
+  const ownerId = resolveGithubOwnerId(req);
+  if (!ownerId) {
+    res.status(401).json({ error: 'Sesión requerida para revocar una conexión.' });
+    return;
+  }
+  try {
+    const result = await revokeProviderConnection(req.params.connectionId, ownerId);
+    clearOAuthCookie(res, SESSION_COOKIE_NAME, '/');
+    res.json(result);
+  } catch (err) {
+    res.status(403).json({ error: err instanceof Error ? err.message : 'Sin permisos para revocar esta conexión.' });
+  }
 });
 
 // --- Phase 3: NOVA UNIVERSAL AUTOINSTALL & 3-Tier Detection ---
@@ -1919,12 +2060,13 @@ app.post('/api/autoinstall/detect', async (req, res) => {
 });
 
 app.post('/api/autoinstall/plan', (req, res) => {
-  const { mode, repoFullName, files, includeWorkflow, optimizeLevel } = req.body as {
+  const { mode, repoFullName, files, includeWorkflow, optimizeLevel, templateRepo } = req.body as {
     mode?: 'fork' | 'existing_repo' | 'template_new';
     repoFullName?: string;
     files?: string[];
     includeWorkflow?: boolean;
     optimizeLevel?: 'analyze' | 'safe';
+    templateRepo?: string;
   };
   if (!mode || !repoFullName) {
     res.status(400).json({ error: 'Debes indicar modalidad y repositorio.' });
@@ -1937,6 +2079,7 @@ app.post('/api/autoinstall/plan', (req, res) => {
     detection,
     includeWorkflow: includeWorkflow !== false,
     optimizeLevel: optimizeLevel === 'analyze' ? 'analyze' : 'safe',
+    templateRepo: typeof templateRepo === 'string' && templateRepo.trim() ? templateRepo.trim() : undefined,
   });
   res.json({ detection, plan });
 });
@@ -1947,7 +2090,11 @@ app.post('/api/autoinstall/execute', async (req, res) => {
     res.status(403).json({ error: 'Origen no autorizado.' });
     return;
   }
-  const ownerId = getRequestOwnerId(req);
+  const ownerId = resolveGithubOwnerId(req);
+  if (!ownerId) {
+    res.status(401).json({ error: 'Inicia sesión o conecta tu cuenta de GitHub antes de ejecutar la instalación.' });
+    return;
+  }
   const body = req.body as {
     connectionId?: string;
     mode?: 'fork' | 'existing_repo' | 'template_new';
@@ -1956,15 +2103,40 @@ app.post('/api/autoinstall/execute', async (req, res) => {
     includeWorkflow?: boolean;
     optimizeLevel?: 'analyze' | 'safe';
     userConfirmed?: boolean;
+    approvedPlanHash?: string;
+    idempotencyKey?: string;
+    templateRepo?: string;
     newRepoPrivate?: boolean;
   };
   if (!body.userConfirmed) {
     res.status(400).json({ error: 'Debes confirmar explícitamente la ficha de transparencia antes de ejecutar.' });
     return;
   }
-  const active = getActiveConnectionFromSession(req);
-  const byId = body.connectionId ? getConnectionTokenById(body.connectionId, ownerId) : null;
-  const creds = active ?? (byId ? { connectionId: body.connectionId!, ownerId, ...byId } : null);
+  if (!body.approvedPlanHash || typeof body.approvedPlanHash !== 'string') {
+    res.status(400).json({ error: 'Falta approvedPlanHash correspondiente a la ficha confirmada.' });
+    return;
+  }
+
+  let creds: { connectionId: string; ownerId: string; accessToken: string; scopes: string[] } | null = null;
+  if (body.connectionId) {
+    try {
+      const byId = getConnectionTokenById(body.connectionId, ownerId);
+      if (!byId) {
+        res.status(404).json({ error: 'La conexión GitHub indicada no existe o fue revocada.' });
+        return;
+      }
+      creds = { connectionId: body.connectionId, ownerId, ...byId };
+    } catch {
+      res.status(403).json({ error: 'No tienes permiso para usar esta conexión GitHub (pertenece a otro usuario).' });
+      return;
+    }
+  } else {
+    const active = getActiveConnectionFromSession(req);
+    if (active && active.ownerId === ownerId) {
+      creds = active;
+    }
+  }
+
   if (!creds) {
     res.status(401).json({ error: 'Conecta tu cuenta de GitHub antes de ejecutar la instalación.' });
     return;
@@ -1977,6 +2149,7 @@ app.post('/api/autoinstall/execute', async (req, res) => {
       detection,
       includeWorkflow: body.includeWorkflow !== false,
       optimizeLevel: body.optimizeLevel === 'analyze' ? 'analyze' : 'safe',
+      templateRepo: typeof body.templateRepo === 'string' && body.templateRepo.trim() ? body.templateRepo.trim() : undefined,
     });
     const result = await executeAutoinstallPlan({
       ownerId,
@@ -1986,6 +2159,8 @@ app.post('/api/autoinstall/execute', async (req, res) => {
       plan,
       detection,
       userConfirmed: true,
+      approvedPlanHash: body.approvedPlanHash,
+      idempotencyKey: body.idempotencyKey,
       newRepoPrivate: Boolean(body.newRepoPrivate),
     });
     res.json(result);
@@ -1996,7 +2171,7 @@ app.post('/api/autoinstall/execute', async (req, res) => {
 });
 
 app.get('/api/autoinstall/installations', requireAdminAuth, (req, res) => {
-  const ownerId = getRequestOwnerId(req);
+  const ownerId = getRequestOwnerId(req)!;
   res.json({
     installations: listManagedInstallations(ownerId),
     operations: listOperationRecords(ownerId),
@@ -2006,6 +2181,7 @@ app.get('/api/autoinstall/installations', requireAdminAuth, (req, res) => {
 
 app.post('/api/autoinstall/installations/:id/check-update', requireAdminAuth, (req, res) => {
   try {
+    const ownerId = getRequestOwnerId(req)!;
     const { currentFiles, targetVersion } = req.body as {
       currentFiles?: Record<string, string>;
       targetVersion?: string;
@@ -2013,7 +2189,7 @@ app.post('/api/autoinstall/installations/:id/check-update', requireAdminAuth, (r
     res.json(
       checkUpdateCompatibilityAndDrift({
         installationId: req.params.id,
-        ownerId: getRequestOwnerId(req),
+        ownerId,
         currentRepoFileContents: currentFiles || {},
         targetVersion,
       }),
@@ -2025,6 +2201,7 @@ app.post('/api/autoinstall/installations/:id/check-update', requireAdminAuth, (r
 
 app.post('/api/autoinstall/installations/:id/apply-update', requireAdminAuth, (req, res) => {
   try {
+    const ownerId = getRequestOwnerId(req)!;
     const { toVersion, previousFiles, newHashes, compatibilityReport } = req.body as {
       toVersion: string;
       previousFiles: Record<string, string>;
@@ -2034,7 +2211,7 @@ app.post('/api/autoinstall/installations/:id/apply-update', requireAdminAuth, (r
     res.json(
       createUpdateSnapshotAndApply({
         installationId: req.params.id,
-        ownerId: getRequestOwnerId(req),
+        ownerId,
         toVersion: toVersion || '3.1.0',
         previousFiles: previousFiles || {},
         newHashes: newHashes || {},
@@ -2048,7 +2225,8 @@ app.post('/api/autoinstall/installations/:id/apply-update', requireAdminAuth, (r
 
 app.post('/api/autoinstall/snapshots/:snapshotId/rollback', requireAdminAuth, (req, res) => {
   try {
-    res.json(rollbackInstallationSnapshot(req.params.snapshotId, getRequestOwnerId(req)));
+    const ownerId = getRequestOwnerId(req)!;
+    res.json(rollbackInstallationSnapshot(req.params.snapshotId, ownerId));
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -2078,6 +2256,41 @@ app.get('/api/platforms/bundles', (req, res) => {
   });
 });
 
+// Scoped CORS for standalone NOVA Portal (GitHub Pages / configured NOVA_PORTAL_ORIGINS, never credentials + wildcard)
+function isAllowedPortalOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  if (isAllowedRequestOrigin(origin)) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  const extraOrigins = (process.env.NOVA_PORTAL_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (extraOrigins.includes(parsed.origin)) return true;
+  if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.github.io')) return true;
+  return false;
+}
+
+app.use('/api/public-audit', (req, res, next) => {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (origin && isAllowedPortalOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
 app.post('/api/public-audit/site', async (req, res) => {
   const rl = checkRateLimit(`site_audit:${req.ip || 'local'}`, 20);
   if (!rl.allowed) {
@@ -2093,7 +2306,7 @@ app.post('/api/public-audit/site', async (req, res) => {
     const result = await runExternalSiteAudit({
       url: url.trim(),
       level: level === 'analyze' || level === 'advanced' ? level : 'safe',
-      ownerId: getRequestOwnerId(req),
+      ownerId: getRequestOwnerId(req) || 'public-audit',
     });
     res.json({ ...result, limits: AUDIT_LIMITS });
   } catch (err) {
@@ -2112,25 +2325,61 @@ app.get('/api/public-audit/download/:token', (req, res) => {
 
 // --- Phase 5: Benchmark, Security Monitor, Automation, Backups & Recovery ---
 app.get('/api/benchmarks', requireAdminAuth, (req, res) => {
-  res.json({ runs: listBenchmarkRuns(getRequestOwnerId(req)) });
+  const ownerId = getRequestOwnerId(req)!;
+  res.json({ runs: listBenchmarkRuns(ownerId) });
 });
 
 app.post('/api/benchmarks/run', requireAdminAuth, async (req, res) => {
-  const ownerId = getRequestOwnerId(req);
-  const { label, phase, projectId } = req.body as {
+  const ownerId = getRequestOwnerId(req)!;
+  const { label, phase, projectId, samples, target } = req.body as {
     label?: string;
     phase?: 'before' | 'after' | 'snapshot';
     projectId?: string;
+    samples?: number;
+    target?: 'overview' | 'project_module' | 'preview_original' | 'preview_optimized';
   };
-  const targetUrl = `http://127.0.0.1:${activeHttpPort}/api/overview`;
+  const sampleCount = Math.min(50, Math.max(5, Number.isFinite(Number(samples)) ? Math.round(Number(samples)) : 15));
+  const selectedTarget = target || 'overview';
+  let targetPath = '/api/overview';
+  let defaultLabel = `HTTP/1.1 real (/api/overview · ${sampleCount} muestras)`;
+  const authHeader = req.headers.authorization;
+
+  if (selectedTarget !== 'overview') {
+    const ownedProject = projectId ? getProjectByIdForOwner(projectId, ownerId) : getAllProjects(ownerId)[0];
+    if (!ownedProject) {
+      res.status(404).json({ error: 'Proyecto no encontrado o sin permisos para benchmark.' });
+      return;
+    }
+    if (selectedTarget === 'project_module') {
+      const mod = ownedProject.modules[0];
+      if (!mod) {
+        res.status(400).json({ error: 'El proyecto no tiene módulos para medir.' });
+        return;
+      }
+      targetPath = `/api/projects/${ownedProject.id}/invoke/${mod.id}`;
+      defaultLabel = `Módulo ${mod.name} (${sampleCount} muestras)`;
+    } else if (selectedTarget === 'preview_original') {
+      targetPath = `/preview/${ownedProject.id}/original/index.html`;
+      defaultLabel = `Preview original (${ownedProject.name} · ${sampleCount} muestras)`;
+    } else {
+      targetPath = `/preview/${ownedProject.id}/optimized/index.html`;
+      defaultLabel = `Preview optimizado (${ownedProject.name} · ${sampleCount} muestras)`;
+    }
+  }
+
+  const targetUrl = `http://127.0.0.1:${activeHttpPort}${targetPath}`;
   const latencies: number[] = [];
   let rawBytes = 0;
   let wireBytes = 0;
   let encoding = 'identity';
 
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < sampleCount; i++) {
     const t0 = process.hrtime.bigint();
-    const r = await fetch(targetUrl, { headers: { 'Accept-Encoding': 'br, gzip' } });
+    const hdrs: Record<string, string> = {
+      'Accept-Encoding': selectedTarget === 'preview_original' ? 'identity' : 'br, gzip',
+    };
+    if (authHeader && selectedTarget !== 'overview') hdrs.Authorization = String(authHeader);
+    const r = await fetch(targetUrl, { headers: hdrs });
     const buf = Buffer.from(await r.arrayBuffer());
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;
     latencies.push(Number(ms.toFixed(2)));
@@ -2142,7 +2391,7 @@ app.post('/api/benchmarks/run', requireAdminAuth, async (req, res) => {
   const run = recordMeasuredBenchmarkRun({
     ownerId,
     projectId: projectId ?? null,
-    label: label || 'Benchmark HTTP/1.1 real (/api/overview)',
+    label: label || defaultLabel,
     phase: phase || 'snapshot',
     protocol: 'HTTP/1.1',
     encoding,
@@ -2154,7 +2403,8 @@ app.post('/api/benchmarks/run', requireAdminAuth, async (req, res) => {
 });
 
 app.get('/api/security-monitor', requireAdminAuth, (req, res) => {
-  res.json(buildSecurityMonitorSnapshot(getRequestOwnerId(req)));
+  const ownerId = getRequestOwnerId(req)!;
+  res.json(buildSecurityMonitorSnapshot(ownerId));
 });
 
 app.post('/api/security-monitor/scan-text', requireAdminAuth, (req, res) => {
@@ -2163,34 +2413,40 @@ app.post('/api/security-monitor/scan-text', requireAdminAuth, (req, res) => {
 });
 
 app.get('/api/automation/tasks', requireAdminAuth, (req, res) => {
-  res.json({ tasks: listAutomationTasks(getRequestOwnerId(req)) });
+  const ownerId = getRequestOwnerId(req)!;
+  res.json({ tasks: listAutomationTasks(ownerId) });
 });
 
 app.post('/api/automation/tasks/:taskId/toggle', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
   const { enabled } = req.body as { enabled?: boolean };
-  res.json({ tasks: toggleAutomationTask(req.params.taskId, Boolean(enabled), getRequestOwnerId(req)) });
+  res.json({ tasks: toggleAutomationTask(req.params.taskId, Boolean(enabled), ownerId) });
 });
 
 app.post('/api/automation/tasks/:taskId/run', requireAdminAuth, async (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
   try {
-    res.json(await executeAutomationTask(req.params.taskId, getRequestOwnerId(req)));
+    res.json(await executeAutomationTask(req.params.taskId, ownerId));
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 app.get('/api/backups', requireAdminAuth, (req, res) => {
-  res.json({ backups: listSystemBackups(getRequestOwnerId(req)) });
+  const ownerId = getRequestOwnerId(req)!;
+  res.json({ backups: listSystemBackups(ownerId) });
 });
 
 app.post('/api/backups/create', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
   const { label } = req.body as { label?: string };
-  res.json(createSystemBackup(label || 'Respaldo manual NOVA', getRequestOwnerId(req)));
+  res.json(createSystemBackup(label || 'Respaldo manual NOVA', ownerId));
 });
 
 app.post('/api/backups/:backupId/verify-recovery', requireAdminAuth, (req, res) => {
+  const ownerId = getRequestOwnerId(req)!;
   try {
-    res.json(verifyBackupRecovery(req.params.backupId, getRequestOwnerId(req)));
+    res.json(verifyBackupRecovery(req.params.backupId, ownerId));
   } catch (err) {
     res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
   }
@@ -2272,6 +2528,13 @@ export async function startHttp2Companion(preferredPort = PORT + 1): Promise<num
     // 1. /api/projects/:projectId/invoke/:moduleId
     const invokeMatch = /^\/api\/projects\/([^/]+)\/invoke\/([^/]+)$/.exec(pathname);
     if (invokeMatch) {
+      const targetProjId = decodeURIComponent(invokeMatch[1]);
+      const access = canAccessProjectPubliclyOrAsOwner(targetProjId, req.headers);
+      if (!access.allowed) {
+        res.writeHead(access.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: access.error }));
+        return;
+      }
       let bodyObj: Record<string, unknown> | undefined;
       if (req.method === 'POST') {
         const chunks: Buffer[] = [];
@@ -2289,7 +2552,7 @@ export async function startHttp2Companion(preferredPort = PORT + 1): Promise<num
       }
 
       const result = await executeModuleRequest({
-        projectId: decodeURIComponent(invokeMatch[1]),
+        projectId: targetProjId,
         moduleId: decodeURIComponent(invokeMatch[2]),
         method: req.method || 'GET',
         headers: req.headers,
@@ -2325,8 +2588,15 @@ export async function startHttp2Companion(preferredPort = PORT + 1): Promise<num
     // 2. /preview/:projectId/:variant/*
     const prevMatch = /^\/preview\/([^/]+)\/(original|optimized)(?:\/(.*))?$/.exec(pathname);
     if (prevMatch) {
+      const targetProjId = decodeURIComponent(prevMatch[1]);
+      const access = canAccessProjectPubliclyOrAsOwner(targetProjId, req.headers);
+      if (!access.allowed) {
+        res.writeHead(access.status, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(access.error || 'Acceso denegado');
+        return;
+      }
       const payload = resolvePreviewPayload(
-        decodeURIComponent(prevMatch[1]),
+        targetProjId,
         prevMatch[2] as 'original' | 'optimized',
         prevMatch[3] || 'index.html',
         String(req.headers['accept-encoding'] || ''),

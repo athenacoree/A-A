@@ -1,7 +1,7 @@
 {
-  "name": "NOVA Studio & TURBO",
-  "short_name": "NOVA",
-  "description": "Plataforma de optimización multilenguaje, aceleración web con NOVA TURBO, autoinstalación en GitHub y monitoreo real.",
+  "name": "A!!A Studio & TURBO",
+  "short_name": "A!!A",
+  "description": "Plataforma de optimización multilenguaje, aceleración web con A!!A TURBO, autoinstalación en GitHub y monitoreo real.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

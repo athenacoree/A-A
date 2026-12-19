@@ -399,4 +399,7 @@ export interface AuthStatus {
   initialized: boolean;
   authenticated: boolean;
   source: 'env' | 'db' | 'unconfigured';
+  bootstrapTokenRequired?: boolean;
+  publicSetupLocked?: boolean;
+  setupBlockedReason?: string | null;
 }

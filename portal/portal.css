@@ -8,8 +8,13 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
+  html {
+    scroll-behavior: smooth;
+  }
+
   body {
     font-family: var(--font-sans);
+    overflow-x: hidden;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -19,5 +24,248 @@
   code, pre, .font-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Atmospheric blurred background mesh (light + dark) */
+.portal-ambient {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(60rem 42rem at 12% 8%, rgba(59, 130, 246, 0.16), transparent 62%),
+    radial-gradient(48rem 36rem at 88% 16%, rgba(16, 185, 129, 0.14), transparent 58%),
+    radial-gradient(52rem 40rem at 52% 84%, rgba(99, 102, 241, 0.14), transparent 62%),
+    linear-gradient(180deg, #f1f5fb 0%, #e7eef8 52%, #edf2f9 100%);
+}
+
+.dark .portal-ambient {
+  background:
+    radial-gradient(60rem 42rem at 14% 6%, rgba(37, 99, 235, 0.24), transparent 62%),
+    radial-gradient(46rem 36rem at 88% 18%, rgba(16, 185, 129, 0.16), transparent 58%),
+    radial-gradient(56rem 42rem at 50% 88%, rgba(79, 70, 229, 0.18), transparent 64%),
+    linear-gradient(180deg, #060b16 0%, #091122 48%, #060b16 100%);
+}
+
+.portal-orb {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(72px);
+  will-change: transform;
+  animation: orb-drift 18s ease-in-out infinite alternate;
+}
+
+.portal-grid-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.38;
+  background-image:
+    linear-gradient(to right, rgba(15, 23, 42, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.05) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 75% 65% at 50% 24%, #000 30%, transparent 100%);
+}
+
+.dark .portal-grid-veil {
+  opacity: 0.28;
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.1) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.1) 1px, transparent 1px);
+}
+
+/* Floating top notch (Dynamic Island aesthetic) */
+.glass-notch {
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(28px) saturate(1.55);
+  -webkit-backdrop-filter: blur(28px) saturate(1.55);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    0 12px 36px -14px rgba(15, 23, 42, 0.18),
+    0 1px 0 0 rgba(255, 255, 255, 0.9) inset;
+}
+
+.dark .glass-notch {
+  background: rgba(11, 18, 34, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow:
+    0 16px 42px -12px rgba(2, 6, 23, 0.65),
+    0 1px 0 0 rgba(255, 255, 255, 0.1) inset;
+}
+
+.glass-notch-scrolled {
+  background: rgba(255, 255, 255, 0.84);
+  box-shadow:
+    0 16px 42px -14px rgba(15, 23, 42, 0.24),
+    0 1px 0 0 rgba(255, 255, 255, 0.95) inset;
+}
+
+.dark .glass-notch-scrolled {
+  background: rgba(9, 15, 30, 0.84);
+  border-color: rgba(148, 163, 184, 0.28);
+  box-shadow:
+    0 20px 48px -12px rgba(2, 6, 23, 0.78),
+    0 1px 0 0 rgba(255, 255, 255, 0.12) inset;
+}
+
+/* Layered translucent frosted panels */
+.glass-panel {
+  background: rgba(255, 255, 255, 0.62);
+  backdrop-filter: blur(22px) saturate(1.4);
+  -webkit-backdrop-filter: blur(22px) saturate(1.4);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 18px 42px -22px rgba(15, 23, 42, 0.18),
+    0 1px 0 0 rgba(255, 255, 255, 0.82) inset;
+}
+
+.dark .glass-panel {
+  background: rgba(15, 23, 42, 0.56);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  box-shadow:
+    0 20px 48px -20px rgba(2, 6, 23, 0.7),
+    0 1px 0 0 rgba(255, 255, 255, 0.08) inset;
+}
+
+.glass-panel-strong {
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(30px) saturate(1.55);
+  -webkit-backdrop-filter: blur(30px) saturate(1.55);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow:
+    0 28px 70px -20px rgba(15, 23, 42, 0.28),
+    0 1px 0 0 rgba(255, 255, 255, 0.95) inset;
+}
+
+.dark .glass-panel-strong {
+  background: rgba(10, 16, 32, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  box-shadow:
+    0 30px 80px -20px rgba(0, 0, 0, 0.82),
+    0 1px 0 0 rgba(255, 255, 255, 0.1) inset;
+}
+
+/* Tactile touch & ripple feedback */
+.touch-surface {
+  position: relative;
+  overflow: hidden;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, background-color 180ms ease, border-color 180ms ease;
+}
+
+.touch-surface:active {
+  transform: scale(0.96);
+}
+
+.touch-ripple {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(59, 130, 246, 0.38) 0%, rgba(147, 197, 253, 0.12) 60%, transparent 75%);
+  transform: translate(-50%, -50%) scale(0);
+  animation: touch-ripple-expand 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.dark .touch-ripple {
+  background: radial-gradient(circle, rgba(96, 165, 250, 0.42) 0%, rgba(56, 189, 248, 0.14) 60%, transparent 75%);
+}
+
+/* Compositor-only micro-animations */
+.float-card-a {
+  animation: float-slow 8s ease-in-out infinite alternate;
+}
+
+.float-card-b {
+  animation: float-slow 10s ease-in-out -3s infinite alternate;
+}
+
+.panel-reveal {
+  animation: panel-pop 280ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.backdrop-reveal {
+  animation: fade-in 200ms ease forwards;
+}
+
+.svg-dash-flow {
+  stroke-dasharray: 6 6;
+  animation: dash-move 2.2s linear infinite;
+}
+
+@keyframes orb-drift {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    transform: translate3d(32px, -24px, 0) scale(1.06);
+  }
+}
+
+@keyframes float-slow {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, -8px, 0);
+  }
+}
+
+@keyframes touch-ripple-expand {
+  0% {
+    transform: translate(-50%, -50%) scale(0);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.8);
+    opacity: 0;
+  }
+}
+
+@keyframes panel-pop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes fade-in {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes dash-move {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .portal-orb,
+  .float-card-a,
+  .float-card-b,
+  .svg-dash-flow,
+  .touch-ripple,
+  .panel-reveal,
+  .backdrop-reveal {
+    animation: none !important;
+  }
+  .touch-surface:active {
+    transform: none;
   }
 }

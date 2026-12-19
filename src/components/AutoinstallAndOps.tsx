@@ -24,6 +24,11 @@ interface PermissionEntry {
 
 interface GithubStatusResp {
   configured: boolean;
+  oauthAppReady?: boolean;
+  githubAppReady?: boolean;
+  githubAppPartialWarning?: string | null;
+  templateRepo?: string | null;
+  missingGithubAppEnvVars?: string[];
   authMode: string;
   callbackUrl: string;
   officialRepo: string;
@@ -53,8 +58,11 @@ interface TransparencyPlanResp {
   };
   plan: {
     planId: string;
+    planHash: string;
     mode: string;
     repoFullName: string;
+    templateRepo?: string | null;
+    templateSource?: string | null;
     executionTarget: string;
     filesToCreateOrUpdate: Array<{ path: string; reason: string; content: string; sha256: string }>;
     requiredPermissions: string[];
@@ -98,13 +106,14 @@ export function AutoinstallView({
   const [status, setStatus] = useState<GithubStatusResp | null>(null);
   const [mode, setMode] = useState<'fork' | 'existing_repo' | 'template_new'>('existing_repo');
   const [repoFullName, setRepoFullName] = useState('tu-usuario/mi-sitio');
+  const [templateRepo, setTemplateRepo] = useState('');
   const [sampleFiles, setSampleFiles] = useState('index.html, vite.config.ts, .github/workflows/deploy.yml');
   const [includeWorkflow, setIncludeWorkflow] = useState(true);
   const [optimizeLevel, setOptimizeLevel] = useState<'analyze' | 'safe'>('safe');
   const [planData, setPlanData] = useState<TransparencyPlanResp | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ kind: 'ok' | 'err'; text: string; url?: string | null } | null>(null);
+  const [message, setMessage] = useState<{ kind: 'ok' | 'err'; text: string; url?: string | null; verifiedFiles?: string[]; stageLog?: Array<{ stage: string; ok: boolean; detail: string }> } | null>(null);
   const popupRef = useRef<Window | null>(null);
 
   const loadStatus = useCallback(async () => {
@@ -171,7 +180,14 @@ export function AutoinstallView({
       const res = await fetch('/api/autoinstall/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, repoFullName: repoFullName.trim(), files, includeWorkflow, optimizeLevel }),
+        body: JSON.stringify({
+          mode,
+          repoFullName: repoFullName.trim(),
+          files,
+          includeWorkflow,
+          optimizeLevel,
+          templateRepo: mode === 'template_new' && templateRepo.trim() ? templateRepo.trim() : undefined,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Error generando plan');
@@ -206,13 +222,28 @@ export function AutoinstallView({
           files,
           includeWorkflow,
           optimizeLevel,
+          templateRepo: mode === 'template_new' && templateRepo.trim() ? templateRepo.trim() : undefined,
           userConfirmed: true,
+          approvedPlanHash: planData.plan.planHash,
+          idempotencyKey: `${repoFullName.trim()}:${planData.plan.planHash}`,
         }),
       });
-      const data = (await res.json()) as { message?: string; prUrl?: string | null; error?: string };
+      const data = (await res.json()) as {
+        message?: string;
+        prUrl?: string | null;
+        error?: string;
+        verifiedFiles?: string[];
+        stageLog?: Array<{ stage: string; ok: boolean; detail: string }>;
+      };
       if (res.status === 401 && !status?.connected) onRequireAuth();
       if (!res.ok) throw new Error(data.error || 'Error ejecutando instalación');
-      setMessage({ kind: 'ok', text: data.message || 'Instalación verificada.', url: data.prUrl });
+      setMessage({
+        kind: 'ok',
+        text: data.message || 'Instalación verificada.',
+        url: data.prUrl,
+        verifiedFiles: data.verifiedFiles,
+        stageLog: data.stageLog,
+      });
       void loadStatus();
     } catch (err) {
       setMessage({ kind: 'err', text: err instanceof Error ? err.message : String(err) });
@@ -265,25 +296,47 @@ export function AutoinstallView({
         </div>
       )}
 
-      {status && !status.vaultStatus.persistentEncryptionReady && (
-        <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-xs text-slate-600 dark:text-slate-300">
-          Bóveda: {status.vaultStatus.notice}
+      {status?.githubAppPartialWarning && (
+        <div className="p-3 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
+          GitHub App incompleta: {status.githubAppPartialWarning}
+        </div>
+      )}
+
+      {status && (
+        <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-xs text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-6 gap-y-1">
+          <span>OAuth App: <strong>{status.oauthAppReady ? 'Lista' : 'Sin configurar'}</strong></span>
+          <span>GitHub App (RS256 JWT): <strong>{status.githubAppReady ? 'Lista' : 'Sin clave privada'}</strong></span>
+          <span>Bóveda: {status.vaultStatus.mode}</span>
         </div>
       )}
 
       {message && (
         <div
-          className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+          className={`p-3 rounded-lg border text-xs space-y-2 ${
             message.kind === 'err'
               ? 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
               : 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
           }`}
         >
-          <span>{message.text}</span>
-          {message.url && (
-            <a href={message.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline font-medium">
-              Ver en GitHub <ExternalLink className="w-3 h-3" />
-            </a>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{message.text}</span>
+            {message.url && (
+              <a href={message.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 underline font-medium">
+                Ver en GitHub <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+          </div>
+          {message.verifiedFiles && message.verifiedFiles.length > 0 && (
+            <p className="font-mono text-[11px]">Archivos verificados vía API: {message.verifiedFiles.join(', ')}</p>
+          )}
+          {message.stageLog && message.stageLog.length > 0 && (
+            <ul className="list-disc pl-4 text-[11px] space-y-0.5">
+              {message.stageLog.map((s, idx) => (
+                <li key={idx}>
+                  [{s.ok ? 'OK' : 'ERR'}] <strong>{s.stage}</strong>: {s.detail}
+                </li>
+              ))}
+            </ul>
           )}
         </div>
       )}
@@ -339,6 +392,19 @@ export function AutoinstallView({
               className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
             />
           </div>
+          {mode === 'template_new' && (
+            <div className="md:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Repositorio plantilla GitHub (opcional: owner/template-repo; vacío crea starter real)
+              </label>
+              <input
+                value={templateRepo}
+                onChange={(e) => setTemplateRepo(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
+                placeholder={status?.templateRepo || 'owner/nova-starter-template (opcional)'}
+              />
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700 dark:text-slate-300">
@@ -410,6 +476,9 @@ export function AutoinstallView({
             </p>
             <p>
               <strong>Respaldo:</strong> {planData.plan.backupStrategy}
+            </p>
+            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              Hash del plan confirmado (approvedPlanHash): {planData.plan.planHash.slice(0, 24)}…
             </p>
           </div>
 
@@ -533,6 +602,15 @@ export function PlatformsAndAuditView() {
   const [auditResult, setAuditResult] = useState<{
     id: string;
     finalUrl: string;
+    totalBytes: number;
+    potentialSavingsBytes: number;
+    hostingTier: string;
+    detectedHost: string;
+    optimizationScopeNote: string;
+    warnings: string[];
+    analyzedResources: Array<{ url: string; type: string; statusCode: number; bytes: number }>;
+    skippedResources: Array<{ url: string; type: string; reason: string }>;
+    failedResources: Array<{ url: string; type: string; reason: string }>;
     measured: {
       statusCode: number;
       ttfbMs: number;
@@ -686,6 +764,16 @@ export function PlatformsAndAuditView() {
               </div>
             </div>
 
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 text-xs space-y-1">
+              <p className="text-slate-700 dark:text-slate-200">
+                <strong>Alojamiento:</strong> {auditResult.detectedHost} ({auditResult.hostingTier}) · <strong>Peso medido:</strong> {auditResult.totalBytes} B · <strong>Ahorro HTML:</strong> {auditResult.potentialSavingsBytes} B
+              </p>
+              <p className="text-amber-700 dark:text-amber-300">{auditResult.optimizationScopeNote}</p>
+              <p className="text-slate-500 dark:text-slate-400">
+                Subrecursos: {auditResult.analyzedResources?.length ?? 0} analizados · {auditResult.skippedResources?.length ?? 0} omitidos · {auditResult.failedResources?.length ?? 0} fallidos
+              </p>
+            </div>
+
             {auditResult.downloadToken && (
               <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/30 text-xs">
                 <span className="text-emerald-800 dark:text-emerald-300">
@@ -820,7 +908,15 @@ export function OperationsSuiteView({
 }) {
   const [tab, setTab] = useState<'benchmark' | 'security' | 'automation' | 'multiproject'>('benchmark');
   const [benchmarks, setBenchmarks] = useState<Array<{ id: string; label: string; phase: string; protocol: string; encoding: string; rawBytes: number; wireBytes: number; p50Ms: number; p95Ms: number; p99Ms: number; samplesCount: number; dataKind: string; createdAt: string }>>([]);
-  const [secMonitor, setSecMonitor] = useState<{ auditChain: { valid: boolean; totalEntries: number; reason: string | null }; vaultStatus: { mode: string; notice: string }; alerts: Array<{ severity: string; title: string; action: string }> } | null>(null);
+  const [benchSamples, setBenchSamples] = useState(15);
+  const [benchTarget, setBenchTarget] = useState<'overview' | 'project_module' | 'preview_original' | 'preview_optimized'>('overview');
+  const [secMonitor, setSecMonitor] = useState<{
+    auditChain: { valid: boolean; totalEntries: number; reason: string | null };
+    auditChainGuaranteeNote?: string;
+    secretScannerLimitations?: Array<{ id: string; label: string; limitation: string }>;
+    vaultStatus: { mode: string; notice: string };
+    alerts: Array<{ severity: string; title: string; action: string }>;
+  } | null>(null);
   const [tasks, setTasks] = useState<Array<{ id: string; name: string; executionTarget: string; cronExpr: string | null; enabled: boolean; lastStatus: string | null; lastMessage: string | null }>>([]);
   const [installations, setInstallations] = useState<Array<{ id: string; repoFullName: string; mode: string; executionMode: string; detectedHost: string; verificationLevel: string; installedVersion: string; lastStatus: string; prUrl: string | null }>>([]);
   const [backups, setBackups] = useState<Array<{ id: string; label: string; sizeBytes: number; sha256Checksum: string; recoveryVerified: boolean; recoveryDetails: string | null; createdAt: string }>>([]);
@@ -922,28 +1018,58 @@ export function OperationsSuiteView({
 
       {tab === 'benchmark' && (
         <section className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] space-y-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display font-semibold text-sm text-slate-900 dark:text-white">
               NOVA Benchmark (datos estrictamente medidos)
             </h2>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={async () => {
-                setBusy('bench');
-                await fetch('/api/benchmarks/run', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', ...authHeaders() },
-                  body: JSON.stringify({ label: 'HTTP/1.1 real (/api/overview)', phase: 'snapshot' }),
-                });
-                await loadTab();
-                setBusy(null);
-                setMsg('Corrida real registrada (6 muestras medidas).');
-              }}
-              className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md cursor-pointer whitespace-nowrap"
-            >
-              {busy === 'bench' ? 'Midiendo...' : 'Ejecutar benchmark real'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={benchTarget}
+                onChange={(e) => setBenchTarget(e.target.value as typeof benchTarget)}
+                className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
+              >
+                <option value="overview">/api/overview</option>
+                <option value="project_module">Módulo principal</option>
+                <option value="preview_original">Preview original</option>
+                <option value="preview_optimized">Preview optimizado</option>
+              </select>
+              <input
+                type="number"
+                min={5}
+                max={50}
+                value={benchSamples}
+                onChange={(e) => setBenchSamples(Math.min(50, Math.max(5, Number(e.target.value) || 15)))}
+                className="w-16 px-2 py-1.5 text-xs font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md"
+                title="Número de muestras (5-50)"
+              />
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={async () => {
+                  setBusy('bench');
+                  const r = await fetch('/api/benchmarks/run', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+                    body: JSON.stringify({
+                      phase: 'snapshot',
+                      samples: benchSamples,
+                      target: benchTarget,
+                    }),
+                  });
+                  if (r.ok) {
+                    await loadTab();
+                    setMsg(`Corrida real registrada (${benchSamples} muestras medidas en ${benchTarget}).`);
+                  } else {
+                    const err = await r.json().catch(() => ({}));
+                    setMsg(err.error || 'Error ejecutando benchmark.');
+                  }
+                  setBusy(null);
+                }}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md cursor-pointer whitespace-nowrap"
+              >
+                {busy === 'bench' ? 'Midiendo...' : 'Ejecutar benchmark real'}
+              </button>
+            </div>
           </div>
           {benchmarks.length === 0 ? (
             <p className="text-xs text-slate-500">Aún no hay corridas registradas. Pulsa «Ejecutar benchmark real».</p>
@@ -1007,6 +1133,23 @@ export function OperationsSuiteView({
               ))
             )}
           </div>
+          {secMonitor.auditChainGuaranteeNote && (
+            <p className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/20 text-amber-800 dark:text-amber-200">
+              {secMonitor.auditChainGuaranteeNote}
+            </p>
+          )}
+          {secMonitor.secretScannerLimitations && secMonitor.secretScannerLimitations.length > 0 && (
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+              <p className="font-medium text-slate-900 dark:text-white">Cobertura y limitaciones del escáner de secretos</p>
+              <ul className="list-disc pl-4 space-y-1 text-slate-500 dark:text-slate-400">
+                {secMonitor.secretScannerLimitations.map((item) => (
+                  <li key={item.id}>
+                    <strong className="text-slate-700 dark:text-slate-200">{item.label}:</strong> {item.limitation}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </section>
       )}
 

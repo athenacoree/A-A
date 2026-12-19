@@ -317,20 +317,47 @@ export interface SiteAuditFinding {
   scope: 'code_fixable' | 'hosting_managed';
 }
 
+export interface AnalyzedSubresource {
+  url: string;
+  type: 'stylesheet' | 'script' | 'image';
+  statusCode: number;
+  bytes: number;
+}
+
+export interface UnfetchedSubresource {
+  url: string;
+  type: 'stylesheet' | 'script' | 'image';
+  reason: string;
+}
+
 export interface ExternalSiteAuditResult {
   id: string;
   targetUrl: string;
   finalUrl: string;
   level: 'analyze' | 'safe' | 'advanced';
   dataKind: 'measured';
+  // Unified top-level contract consumed by both Studio and standalone NOVA Portal
+  totalBytes: number;
+  potentialSavingsBytes: number;
+  warnings: string[];
+  hostingTier: 'verificado' | 'probable' | 'desconocido';
+  detectedHost: string;
+  optimizationScope: 'none' | 'html_only';
+  optimizationScopeNote: string;
+  analyzedResources: AnalyzedSubresource[];
+  skippedResources: UnfetchedSubresource[];
+  failedResources: UnfetchedSubresource[];
   measured: {
     statusCode: number;
     ttfbMs: number;
     totalMs: number;
     rawHtmlBytes: number;
     optimizedHtmlBytes: number;
+    totalMeasuredBytes: number;
     compressionHeader: string | null;
     subresourcesDetected: number;
+    subresourcesAnalyzed: number;
+    subresourcesFailed: number;
     securityHeadersPresent: string[];
     securityHeadersMissing: string[];
     checkedAt: string;
@@ -341,7 +368,61 @@ export interface ExternalSiteAuditResult {
   };
   findings: SiteAuditFinding[];
   downloadToken: string | null;
+  downloadPath: string | null;
   downloadExpiresAt: string | null;
+}
+
+function detectHostingTierFromHeaders(headers: Record<string, string>): {
+  hostingTier: 'verificado' | 'probable' | 'desconocido';
+  detectedHost: string;
+} {
+  const server = (headers['server'] || '').toLowerCase();
+  if (headers['x-vercel-id'] || server.includes('vercel')) {
+    return { hostingTier: 'verificado', detectedHost: 'vercel' };
+  }
+  if (headers['x-nf-request-id'] || server.includes('netlify')) {
+    return { hostingTier: 'verificado', detectedHost: 'netlify' };
+  }
+  if (headers['x-render-origin-server'] || headers['rndr-id']) {
+    return { hostingTier: 'verificado', detectedHost: 'render' };
+  }
+  if (server.includes('github.com') && headers['x-github-request-id']) {
+    return { hostingTier: 'verificado', detectedHost: 'github_pages' };
+  }
+  if (headers['cf-ray'] && server.includes('cloudflare')) {
+    return { hostingTier: 'probable', detectedHost: 'cloudflare_pages' };
+  }
+  return { hostingTier: 'desconocido', detectedHost: 'unknown' };
+}
+
+function extractSubresourceRefs(html: string, baseUrl: string): Array<{ url: string; type: 'stylesheet' | 'script' | 'image' }> {
+  const refs: Array<{ url: string; type: 'stylesheet' | 'script' | 'image' }> = [];
+  const seen = new Set<string>();
+  const addRef = (raw: string | undefined, type: 'stylesheet' | 'script' | 'image') => {
+    const clean = (raw || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    refs.push({ url: clean, type });
+  };
+  for (const m of html.matchAll(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*>/gi)) {
+    addRef(m[1], 'stylesheet');
+  }
+  for (const m of html.matchAll(/<script\b[^>]*src=["']([^"']+)["'][^>]*>/gi)) {
+    addRef(m[1], 'script');
+  }
+  for (const m of html.matchAll(/<img\b[^>]*src=["']([^"']+)["'][^>]*>/gi)) {
+    addRef(m[1], 'image');
+  }
+  return refs.slice(0, AUDIT_LIMITS.maxSubresources).map((r) => {
+    if (r.url.startsWith('data:') || r.url.startsWith('blob:') || r.url.startsWith('javascript:')) {
+      return r;
+    }
+    try {
+      return { url: new URL(r.url, baseUrl).toString(), type: r.type };
+    } catch {
+      return r;
+    }
+  });
 }
 
 export async function runExternalSiteAudit(input: {
@@ -363,6 +444,7 @@ export async function runExternalSiteAudit(input: {
   const html = fetched.body.toString('utf8');
   const rawHtmlBytes = fetched.body.length;
   const findings: SiteAuditFinding[] = [];
+  const warnings: string[] = [];
 
   const securityChecks = [
     'content-security-policy',
@@ -398,11 +480,7 @@ export async function runExternalSiteAudit(input: {
     });
   }
 
-  const scriptMatches = html.match(/<script\b[^>]*src=["'][^"']+["'][^>]*>/gi) || [];
   const imgMatches = html.match(/<img\b[^>]*>/gi) || [];
-  const linkCssMatches = html.match(/<link\b[^>]*rel=["']stylesheet["'][^>]*>/gi) || [];
-  const subresourcesDetected = scriptMatches.length + imgMatches.length + linkCssMatches.length;
-
   const imgsWithoutLazy = imgMatches.filter((t) => !/loading=/i.test(t)).length;
   if (imgsWithoutLazy > 1) {
     findings.push({
@@ -414,11 +492,88 @@ export async function runExternalSiteAudit(input: {
     });
   }
 
+  // Real bounded subresource inspection with SSRF guard
+  const extractedRefs = extractSubresourceRefs(html, fetched.finalUrl);
+  const subresourcesDetected = extractedRefs.length;
+  const analyzedResources: AnalyzedSubresource[] = [];
+  const skippedResources: UnfetchedSubresource[] = [];
+  const failedResources: UnfetchedSubresource[] = [];
+  const deadline = Date.now() + AUDIT_LIMITS.maxTotalTimeoutMs;
+  let totalBytes = rawHtmlBytes;
+  const MAX_FETCH_SUBRESOURCES = 12;
+
+  for (const ref of extractedRefs) {
+    if (ref.url.startsWith('data:') || ref.url.startsWith('blob:')) {
+      skippedResources.push({ url: ref.url.slice(0, 80), type: ref.type, reason: 'URI inline (no descargable).' });
+      continue;
+    }
+    if (!ref.url.startsWith('http://') && !ref.url.startsWith('https://')) {
+      skippedResources.push({ url: ref.url, type: ref.type, reason: 'Esquema no HTTP/HTTPS.' });
+      continue;
+    }
+    if (analyzedResources.length + failedResources.length >= MAX_FETCH_SUBRESOURCES) {
+      skippedResources.push({ url: ref.url, type: ref.type, reason: `Límite de ${MAX_FETCH_SUBRESOURCES} subrecursos descargados por auditoría.` });
+      continue;
+    }
+    if (Date.now() > deadline || totalBytes >= AUDIT_LIMITS.maxTotalBytes) {
+      skippedResources.push({ url: ref.url, type: ref.type, reason: 'Presupuesto de tiempo o bytes alcanzado.' });
+      continue;
+    }
+    try {
+      const remaining = Math.min(AUDIT_LIMITS.maxAssetBytes, AUDIT_LIMITS.maxTotalBytes - totalBytes);
+      const subRes = await fetchBoundedWithSsrfGuard(
+        ref.url,
+        remaining,
+        Math.min(4_000, Math.max(1_000, deadline - Date.now())),
+        input.lookupOverride,
+      );
+      totalBytes += subRes.body.length;
+      if (subRes.statusCode >= 200 && subRes.statusCode < 400) {
+        analyzedResources.push({
+          url: subRes.finalUrl,
+          type: ref.type,
+          statusCode: subRes.statusCode,
+          bytes: subRes.body.length,
+        });
+      } else {
+        failedResources.push({
+          url: ref.url,
+          type: ref.type,
+          reason: `HTTP ${subRes.statusCode}`,
+        });
+      }
+    } catch (err) {
+      failedResources.push({
+        url: ref.url,
+        type: ref.type,
+        reason: err instanceof Error ? err.message : 'Error descargando recurso',
+      });
+    }
+  }
+
   const optimizedHtml = level === 'analyze' ? html : minifyHtmlSafe(html);
   const optimizedHtmlBytes = Buffer.byteLength(optimizedHtml, 'utf8');
+  const potentialSavingsBytes = Math.max(0, rawHtmlBytes - optimizedHtmlBytes);
+  const optimizationScope: ExternalSiteAuditResult['optimizationScope'] =
+    level === 'analyze' ? 'none' : 'html_only';
+  const optimizationScopeNote =
+    level === 'analyze'
+      ? 'Modo solo lectura: no se generó archivo modificado.'
+      : 'Alcance real: únicamente se minificó el documento HTML. Los subrecursos CSS, JS e imágenes fueron inventariados y medidos por separado, no recompilados.';
+
+  warnings.push(optimizationScopeNote);
+  if (failedResources.length > 0) {
+    warnings.push(`${failedResources.length} subrecurso(s) no pudieron descargarse (bloqueados por seguridad, timeout o error HTTP).`);
+  }
+  if (skippedResources.length > 0) {
+    warnings.push(`${skippedResources.length} subrecurso(s) se omitieron por límites de auditoría o esquema inline.`);
+  }
+
+  const { hostingTier, detectedHost } = detectHostingTierFromHeaders(fetched.headers);
 
   const auditId = `audurl_${crypto.randomUUID().slice(0, 10)}`;
   let downloadToken: string | null = null;
+  let downloadPath: string | null = null;
   let downloadExpiresAt: string | null = null;
   let zipPath: string | null = null;
   let zipTokenHash: string | null = null;
@@ -435,8 +590,15 @@ export async function runExternalSiteAudit(input: {
           auditId,
           targetUrl: input.url,
           finalUrl: fetched.finalUrl,
+          optimizationScope,
+          optimizationScopeNote,
           rawHtmlBytes,
           optimizedHtmlBytes,
+          totalMeasuredBytes: totalBytes,
+          potentialSavingsBytes,
+          analyzedResources,
+          skippedResources,
+          failedResources,
           findings,
           generatedAt: new Date().toISOString(),
         },
@@ -465,6 +627,7 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
 
     const signed = signShortLivedToken({ auditId, ownerId }, AUDIT_LIMITS.zipTtlMs);
     downloadToken = signed.token;
+    downloadPath = `/api/public-audit/download/${signed.token}`;
     downloadExpiresAt = signed.expiresAt;
     zipTokenHash = signed.tokenHash;
   }
@@ -476,15 +639,18 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
     totalMs: fetched.totalMs,
     rawHtmlBytes,
     optimizedHtmlBytes,
+    totalMeasuredBytes: totalBytes,
     compressionHeader,
     subresourcesDetected,
+    subresourcesAnalyzed: analyzedResources.length,
+    subresourcesFailed: failedResources.length,
     securityHeadersPresent: present,
     securityHeadersMissing: missing,
     checkedAt: nowIso,
   };
   const estimates = {
     dataKind: 'estimate' as const,
-    note: 'Los ahorros reales finales en producción dependen también de Brotli/HTTP2/CDN configurados en el hosting.',
+    note: 'Solo se mide el HTML minificado y los subrecursos descargados. Los ahorros totales en producción dependen además de WebP/esbuild/Brotli/HTTP2/CDN.',
   };
 
   db.prepare(`
@@ -511,8 +677,8 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
     ownerId,
     actor: ownerId,
     action: 'external_site_audit',
-    summary: `Auditoría externa (${level}) en ${fetched.finalUrl}: ${rawHtmlBytes}B → ${optimizedHtmlBytes}B (${fetched.totalMs}ms).`,
-    details: { auditId, targetUrl: input.url, statusCode: fetched.statusCode, missingHeaders: missing },
+    summary: `Auditoría externa (${level}, ${optimizationScope}) en ${fetched.finalUrl}: HTML ${rawHtmlBytes}B → ${optimizedHtmlBytes}B, total medido ${totalBytes}B.`,
+    details: { auditId, targetUrl: input.url, statusCode: fetched.statusCode, analyzedCount: analyzedResources.length, failedCount: failedResources.length },
   });
 
   return {
@@ -521,10 +687,21 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
     finalUrl: fetched.finalUrl,
     level,
     dataKind: 'measured',
+    totalBytes,
+    potentialSavingsBytes,
+    warnings,
+    hostingTier,
+    detectedHost,
+    optimizationScope,
+    optimizationScopeNote,
+    analyzedResources,
+    skippedResources,
+    failedResources,
     measured,
     estimates,
     findings,
     downloadToken,
+    downloadPath,
     downloadExpiresAt,
   };
 }

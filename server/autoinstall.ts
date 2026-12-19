@@ -327,8 +327,11 @@ ${pagesDeploy}
 
 export interface TransparencyPlan {
   planId: string;
+  planHash: string;
   mode: 'fork' | 'existing_repo' | 'template_new';
   repoFullName: string;
+  templateRepo: string | null;
+  templateSource: 'github_template' | 'starter_kit_commit' | null;
   executionTarget: 'github_actions_autonomous' | 'hybrid';
   filesToCreateOrUpdate: Array<{ path: string; reason: string; content: string; sha256: string }>;
   requiredPermissions: string[];
@@ -348,12 +351,34 @@ export function computeContentSha(content: string): string {
   return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
+export function computePlanHash(plan: {
+  mode: string;
+  repoFullName: string;
+  templateRepo?: string | null;
+  executionTarget: string;
+  requiredOAuthScopes: string[];
+  filesToCreateOrUpdate: Array<{ path: string; sha256: string }>;
+}): string {
+  const canonical = JSON.stringify({
+    mode: plan.mode,
+    repoFullName: plan.repoFullName,
+    templateRepo: plan.templateRepo ?? null,
+    executionTarget: plan.executionTarget,
+    requiredOAuthScopes: [...plan.requiredOAuthScopes].sort(),
+    files: [...plan.filesToCreateOrUpdate]
+      .map((f) => ({ path: f.path, sha256: f.sha256 }))
+      .sort((a, b) => a.path.localeCompare(b.path)),
+  });
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 export function buildInstallTransparencyPlan(input: {
   mode: 'fork' | 'existing_repo' | 'template_new';
   repoFullName: string;
   detection: HostingDetectionResult;
   includeWorkflow?: boolean;
   optimizeLevel?: 'analyze' | 'safe';
+  templateRepo?: string | null;
 }): TransparencyPlan {
   const includeWorkflow = input.includeWorkflow !== false;
   const optimizeLevel = input.optimizeLevel ?? 'safe';
@@ -395,23 +420,61 @@ export function buildInstallTransparencyPlan(input: {
     });
   }
 
+  const configuredTemplate =
+    (input.templateRepo ?? process.env.NOVA_TEMPLATE_REPO ?? '').trim() || null;
+  const templateRepo =
+    input.mode === 'template_new' && configuredTemplate && configuredTemplate.includes('/')
+      ? configuredTemplate
+      : null;
+  const templateSource: TransparencyPlan['templateSource'] =
+    input.mode === 'template_new' ? (templateRepo ? 'github_template' : 'starter_kit_commit') : null;
+
+  // When template_new has no external GitHub template repository configured, write real starter files
+  if (input.mode === 'template_new' && !templateRepo) {
+    const starterReadme = `# ${input.repoFullName.split('/').pop() || 'NOVA Project'}\n\nProyecto inicial creado con **NOVA UNIVERSAL AUTOINSTALL** (modo kit de inicio).\n\n- Configuración autónoma: \`.nova/config.json\`\n- Workflow CI/CD: \`.github/workflows/nova-autonomous.yml\`\n`;
+    files.push({
+      path: 'README.md',
+      reason: 'Documentación inicial del proyecto plantilla.',
+      content: starterReadme,
+      sha256: computeContentSha(starterReadme),
+    });
+    const starterHtml = `<!doctype html>\n<html lang="es">\n<head>\n  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width,initial-scale=1" />\n  <title>Proyecto NOVA</title>\n</head>\n<body>\n  <main><h1>Proyecto inicializado con NOVA</h1></main>\n</body>\n</html>\n`;
+    files.push({
+      path: 'index.html',
+      reason: 'Página base estática lista para optimizar y publicar.',
+      content: starterHtml,
+      sha256: computeContentSha(starterHtml),
+    });
+  }
+
   const requiredScopes = includeWorkflow ? ['public_repo', 'workflow'] : ['public_repo'];
   const requiredPermissions = includeWorkflow
     ? ['Contents: write', 'Pull requests: write', 'Workflows: write']
     : ['Contents: write', 'Pull requests: write'];
 
-  return {
-    planId: `plan_${crypto.randomUUID().slice(0, 10)}`,
+  const partialPlan = {
     mode: input.mode,
     repoFullName: input.repoFullName,
-    executionTarget: 'github_actions_autonomous',
+    templateRepo,
+    executionTarget: 'github_actions_autonomous' as const,
     filesToCreateOrUpdate: files,
-    requiredPermissions,
     requiredOAuthScopes: requiredScopes,
+  };
+
+  return {
+    planId: `plan_${crypto.randomUUID().slice(0, 10)}`,
+    planHash: computePlanHash(partialPlan),
+    ...partialPlan,
+    templateSource,
+    requiredPermissions,
     backupStrategy:
       input.mode === 'existing_repo'
         ? 'Crea una rama de respaldo nova/backup-<timestamp> y abre un Pull Request revisable sin sobrescribir la rama principal.'
-        : 'Crea un nuevo repositorio aislado bajo tu cuenta sin alterar repositorios existentes.',
+        : input.mode === 'fork'
+          ? 'Crea un fork aislado en tu cuenta, crea una rama de instalación nova/install-<timestamp>, instala los archivos/workflow y abre un Pull Request en tu fork.'
+          : templateRepo
+            ? `Genera un repositorio nuevo desde la plantilla GitHub ${templateRepo} y agrega/verifica los archivos NOVA.`
+            : 'Crea un repositorio nuevo e instala los archivos iniciales reales (kit base + config + workflow) verificándolos antes de confirmar.',
     resourceEstimate: {
       dataKind: 'estimate',
       basis: 'Estimación basada en un workflow estándar ubuntu-latest de GitHub Actions sin compilación pesada.',
@@ -420,17 +483,19 @@ export function buildInstallTransparencyPlan(input: {
     },
     whatItDoes: [
       `Prepara ${files.length} archivo(s) verificados en ${input.repoFullName}.`,
-      'Permite ejecución posterior 100% autónoma en tus GitHub Actions sin depender de un servidor central.',
+      'Verifica cada archivo escrito y la existencia del workflow antes de registrar éxito.',
       input.mode === 'fork'
-        ? 'Solicita a GitHub crear un fork del repositorio oficial.'
+        ? 'Crea el fork oficial, instala los archivos NOVA en una rama dedicada y abre Pull Request.'
         : input.mode === 'template_new'
-          ? 'Solicita a GitHub crear un repositorio nuevo desde plantilla o vacío.'
+          ? templateRepo
+            ? `Genera el repositorio desde la plantilla real ${templateRepo}.`
+            : 'Crea el repositorio e instala un kit de inicio real (no un repositorio vacío).'
           : 'Abre una rama separada y un Pull Request revisable.',
     ],
     whatItDoesNotDo: [
-      'No sobrescribe tu rama principal directamente sin tu revisión.',
+      'No sobrescribe tu rama principal directamente en repositorios existentes o forks.',
       'No envía tus tokens de GitHub al navegador ni almacena secretos en el repositorio.',
-      'No declara un sitio como desplegado hasta que la API o la URL pública lo confirmen.',
+      'No declara una instalación exitosa hasta confirmar en la API de GitHub que todos los archivos existen.',
     ],
   };
 }
@@ -507,6 +572,94 @@ export async function inspectGithubRepository(input: {
   };
 }
 
+interface StageLogEntry {
+  stage: string;
+  status: 'ok' | 'failed';
+  detail: string;
+  at: string;
+}
+
+async function writeAndVerifyPlanFiles(input: {
+  f: typeof fetch;
+  headers: Record<string, string>;
+  owner: string;
+  repo: string;
+  branch: string;
+  files: TransparencyPlan['filesToCreateOrUpdate'];
+  stageLog: StageLogEntry[];
+}): Promise<string[]> {
+  const verifiedPaths: string[] = [];
+
+  for (const file of input.files) {
+    let existingSha: string | undefined;
+    const getFileRes = await input.f(
+      `https://api.github.com/repos/${input.owner}/${input.repo}/contents/${file.path}?ref=${encodeURIComponent(input.branch)}`,
+      { headers: input.headers },
+    );
+    if (getFileRes.ok) {
+      const existingJson = (await getFileRes.json()) as { sha?: string };
+      existingSha = existingJson.sha;
+    }
+    const putRes = await input.f(`https://api.github.com/repos/${input.owner}/${input.repo}/contents/${file.path}`, {
+      method: 'PUT',
+      headers: input.headers,
+      body: JSON.stringify({
+        message: `chore(nova): configurar ${file.path}`,
+        content: Buffer.from(file.content, 'utf8').toString('base64'),
+        branch: input.branch,
+        ...(existingSha ? { sha: existingSha } : {}),
+      }),
+    });
+    if (!putRes.ok) {
+      const errText = await putRes.text();
+      input.stageLog.push({
+        stage: `write:${file.path}`,
+        status: 'failed',
+        detail: `HTTP ${putRes.status}: ${errText.slice(0, 140)}`,
+        at: new Date().toISOString(),
+      });
+      throw new Error(`Error escribiendo ${file.path} (HTTP ${putRes.status}): ${errText.slice(0, 160)}`);
+    }
+    input.stageLog.push({
+      stage: `write:${file.path}`,
+      status: 'ok',
+      detail: `Escrito en rama ${input.branch}`,
+      at: new Date().toISOString(),
+    });
+  }
+
+  // Mandatory post-write verification against GitHub Contents API before declaring success
+  for (const file of input.files) {
+    const verifyRes = await input.f(
+      `https://api.github.com/repos/${input.owner}/${input.repo}/contents/${file.path}?ref=${encodeURIComponent(input.branch)}`,
+      { headers: input.headers },
+    );
+    if (!verifyRes.ok) {
+      input.stageLog.push({
+        stage: `verify:${file.path}`,
+        status: 'failed',
+        detail: `Verificación post-escritura falló (HTTP ${verifyRes.status})`,
+        at: new Date().toISOString(),
+      });
+      throw new Error(`Verificación post-escritura falló para ${file.path} (HTTP ${verifyRes.status}).`);
+    }
+    verifiedPaths.push(file.path);
+    input.stageLog.push({
+      stage: `verify:${file.path}`,
+      status: 'ok',
+      detail: `Confirmado en rama ${input.branch}`,
+      at: new Date().toISOString(),
+    });
+  }
+
+  const requiresWorkflow = input.files.some((fl) => fl.path.startsWith('.github/workflows/'));
+  if (requiresWorkflow && !verifiedPaths.some((p) => p.startsWith('.github/workflows/'))) {
+    throw new Error('Verificación fallida: el workflow de GitHub Actions no quedó confirmado.');
+  }
+
+  return verifiedPaths;
+}
+
 export async function executeAutoinstallPlan(input: {
   ownerId?: string;
   connectionId: string | null;
@@ -515,6 +668,8 @@ export async function executeAutoinstallPlan(input: {
   plan: TransparencyPlan;
   detection: HostingDetectionResult;
   userConfirmed: boolean;
+  approvedPlanHash?: string;
+  idempotencyKey?: string;
   officialRepoSlug?: string;
   newRepoPrivate?: boolean;
   fetchFn?: typeof fetch;
@@ -526,10 +681,20 @@ export async function executeAutoinstallPlan(input: {
   backupBranch: string | null;
   activeBranch: string | null;
   prUrl: string | null;
+  verifiedFiles: string[];
+  stageLog: StageLogEntry[];
+  deduplicated?: boolean;
   message: string;
 }> {
   if (!input.userConfirmed) {
     throw new Error('Confirmación explícita requerida: debes revisar y aprobar la ficha de transparencia antes de escribir.');
+  }
+
+  const expectedHash = computePlanHash(input.plan);
+  if (!input.approvedPlanHash || input.approvedPlanHash !== expectedHash) {
+    throw new Error(
+      'El hash del plan aprobado no coincide con la ficha actual (o falta approvedPlanHash). Genera y confirma el plan nuevamente.',
+    );
   }
 
   const ownerId = input.ownerId || DEFAULT_OWNER_ID;
@@ -541,18 +706,52 @@ export async function executeAutoinstallPlan(input: {
     );
   }
 
+  // Idempotency guard: prevent duplicate forks/branches/PRs when retrying the same approved plan
+  const idemKey = input.idempotencyKey?.trim() || `${ownerId}:${expectedHash}`;
+  const prevOk = db
+    .prepare(
+      "SELECT id, installation_id, result_json, stage_log_json FROM operation_records WHERE owner_id = ? AND idempotency_key = ? AND status = 'success' ORDER BY created_at DESC LIMIT 1",
+    )
+    .get(ownerId, idemKey);
+  if (prevOk && prevOk.installation_id && prevOk.result_json) {
+    const parsed = JSON.parse(String(prevOk.result_json)) as {
+      targetRepo: string;
+      backupBranch: string | null;
+      activeBranch: string | null;
+      prUrl: string | null;
+      verifiedFiles?: string[];
+    };
+    return {
+      operationId: String(prevOk.id),
+      installationId: String(prevOk.installation_id),
+      status: 'success',
+      repoFullName: parsed.targetRepo,
+      backupBranch: parsed.backupBranch ?? null,
+      activeBranch: parsed.activeBranch ?? null,
+      prUrl: parsed.prUrl ?? null,
+      verifiedFiles: parsed.verifiedFiles ?? [],
+      stageLog: prevOk.stage_log_json ? (JSON.parse(String(prevOk.stage_log_json)) as StageLogEntry[]) : [],
+      deduplicated: true,
+      message: `Operación ya ejecutada previamente (idempotencia confirmada en ${parsed.targetRepo}).`,
+    };
+  }
+
   const opId = `op_${crypto.randomUUID().slice(0, 10)}`;
   const nowIso = new Date().toISOString();
+  const stageLog: StageLogEntry[] = [];
   db.prepare(`
     INSERT INTO operation_records (
-      id, owner_id, installation_id, operation_type, plan_json, permissions_json,
-      execution_target, resource_estimate, backup_ref, user_confirmed, status, created_at
-    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 1, 'running', ?)
+      id, owner_id, installation_id, operation_type, plan_json, plan_hash, idempotency_key,
+      permissions_json, execution_target, resource_estimate, backup_ref, user_confirmed,
+      status, stage_log_json, created_at
+    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'running', '[]', ?)
   `).run(
     opId,
     ownerId,
     `autoinstall_${input.plan.mode}`,
     JSON.stringify(input.plan),
+    expectedHash,
+    idemKey,
     JSON.stringify(input.plan.requiredOAuthScopes),
     input.plan.executionTarget,
     JSON.stringify(input.plan.resourceEstimate),
@@ -573,6 +772,7 @@ export async function executeAutoinstallPlan(input: {
     let backupBranch: string | null = null;
     let activeBranch: string | null = null;
     let prUrl: string | null = null;
+    let verifiedFiles: string[] = [];
 
     if (input.plan.mode === 'fork') {
       const official = input.officialRepoSlug || (process.env.NOVA_OFFICIAL_REPO || '').trim();
@@ -586,34 +786,143 @@ export async function executeAutoinstallPlan(input: {
       });
       if (!forkRes.ok) {
         const body = await forkRes.text();
+        stageLog.push({ stage: 'fork_create', status: 'failed', detail: `HTTP ${forkRes.status}`, at: new Date().toISOString() });
         throw new Error(`GitHub rechazó el fork (HTTP ${forkRes.status}): ${body.slice(0, 180)}`);
       }
       const forkJson = (await forkRes.json()) as { full_name?: string; default_branch?: string; html_url?: string };
       targetRepo = forkJson.full_name || targetRepo;
       defaultBranch = forkJson.default_branch || 'main';
-      prUrl = forkJson.html_url || null;
-    } else if (input.plan.mode === 'template_new') {
-      const repoName = targetRepo.includes('/') ? targetRepo.split('/')[1] : targetRepo;
-      const createRes = await f('https://api.github.com/user/repos', {
+      stageLog.push({ stage: 'fork_create', status: 'ok', detail: `Fork listo: ${targetRepo}`, at: new Date().toISOString() });
+
+      const [fOwner, fRepo] = targetRepo.split('/');
+      if (!fOwner || !fRepo) throw new Error('Nombre de fork inválido devuelto por GitHub.');
+
+      // Poll fork base branch ref (GitHub forks can finish asynchronously)
+      let baseSha: string | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const refRes = await f(
+          `https://api.github.com/repos/${fOwner}/${fRepo}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
+          { headers },
+        );
+        if (refRes.ok) {
+          const refJson = (await refRes.json()) as { object?: { sha?: string } };
+          if (refJson.object?.sha) {
+            baseSha = refJson.object.sha;
+            break;
+          }
+        }
+      }
+      if (!baseSha) {
+        stageLog.push({ stage: 'fork_branch_read', status: 'failed', detail: `No se pudo leer rama base ${defaultBranch}`, at: new Date().toISOString() });
+        throw new Error(`El fork ${targetRepo} aún no expone la rama base ${defaultBranch}; reintenta en unos segundos.`);
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      backupBranch = `nova/backup-${stamp}`;
+      activeBranch = `nova/install-${stamp}`;
+
+      const backupRes = await f(`https://api.github.com/repos/${fOwner}/${fRepo}/git/refs`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ref: `refs/heads/${backupBranch}`, sha: baseSha }),
+      });
+      if (!backupRes.ok) throw new Error(`No se pudo crear rama de respaldo en el fork (HTTP ${backupRes.status}).`);
+      const branchRes = await f(`https://api.github.com/repos/${fOwner}/${fRepo}/git/refs`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ref: `refs/heads/${activeBranch}`, sha: baseSha }),
+      });
+      if (!branchRes.ok) throw new Error(`No se pudo crear rama de instalación en el fork (HTTP ${branchRes.status}).`);
+
+      verifiedFiles = await writeAndVerifyPlanFiles({
+        f,
+        headers,
+        owner: fOwner,
+        repo: fRepo,
+        branch: activeBranch,
+        files: input.plan.filesToCreateOrUpdate,
+        stageLog,
+      });
+
+      const prRes = await f(`https://api.github.com/repos/${fOwner}/${fRepo}/pulls`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          name: repoName,
-          private: Boolean(input.newRepoPrivate),
-          auto_init: true,
-          description: 'Proyecto creado y configurado automáticamente con NOVA Autonomous Actions.',
+          title: 'chore: integrar NOVA Autonomous Actions en el fork',
+          head: activeBranch,
+          base: defaultBranch,
+          body: `Fork creado e instalado con archivos verificados por NOVA.\n\n- Respaldo: \`${backupBranch}\`\n- Archivos verificados: ${verifiedFiles.map((p) => `\`${p}\``).join(', ')}`,
         }),
       });
-      if (!createRes.ok) {
-        const body = await createRes.text();
-        throw new Error(`GitHub rechazó crear el repositorio (HTTP ${createRes.status}): ${body.slice(0, 180)}`);
+      if (!prRes.ok) {
+        const errText = await prRes.text();
+        stageLog.push({ stage: 'fork_pr', status: 'failed', detail: `HTTP ${prRes.status}`, at: new Date().toISOString() });
+        throw new Error(`Archivos escritos en ${activeBranch}, pero falló abrir PR (HTTP ${prRes.status}): ${errText.slice(0, 140)}`);
       }
-      const created = (await createRes.json()) as { full_name: string; default_branch?: string; html_url?: string };
+      const prJson = (await prRes.json()) as { html_url?: string };
+      prUrl = prJson.html_url || forkJson.html_url || null;
+      stageLog.push({ stage: 'fork_pr', status: 'ok', detail: prUrl || 'PR abierto', at: new Date().toISOString() });
+    } else if (input.plan.mode === 'template_new') {
+      const repoName = targetRepo.includes('/') ? targetRepo.split('/')[1] : targetRepo;
+      const tplSlug = input.plan.templateRepo || (process.env.NOVA_TEMPLATE_REPO || '').trim() || null;
+
+      let created: { full_name: string; default_branch?: string; html_url?: string };
+      if (tplSlug && tplSlug.includes('/')) {
+        const [tOwner, tRepo] = tplSlug.split('/');
+        const genRes = await f(`https://api.github.com/repos/${tOwner}/${tRepo}/generate`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            name: repoName,
+            private: Boolean(input.newRepoPrivate),
+            description: `Proyecto generado desde plantilla real ${tplSlug} con NOVA.`,
+          }),
+        });
+        if (!genRes.ok) {
+          const body = await genRes.text();
+          stageLog.push({ stage: 'template_generate', status: 'failed', detail: `HTTP ${genRes.status}`, at: new Date().toISOString() });
+          throw new Error(`GitHub rechazó generar desde plantilla ${tplSlug} (HTTP ${genRes.status}): ${body.slice(0, 180)}`);
+        }
+        created = (await genRes.json()) as { full_name: string; default_branch?: string; html_url?: string };
+        stageLog.push({ stage: 'template_generate', status: 'ok', detail: `Generado desde ${tplSlug}`, at: new Date().toISOString() });
+      } else {
+        const createRes = await f('https://api.github.com/user/repos', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            name: repoName,
+            private: Boolean(input.newRepoPrivate),
+            auto_init: true,
+            description: 'Proyecto creado desde el kit de inicio NOVA Autonomous Actions.',
+          }),
+        });
+        if (!createRes.ok) {
+          const body = await createRes.text();
+          stageLog.push({ stage: 'repo_create', status: 'failed', detail: `HTTP ${createRes.status}`, at: new Date().toISOString() });
+          throw new Error(`GitHub rechazó crear el repositorio (HTTP ${createRes.status}): ${body.slice(0, 180)}`);
+        }
+        created = (await createRes.json()) as { full_name: string; default_branch?: string; html_url?: string };
+        stageLog.push({ stage: 'repo_create', status: 'ok', detail: `Repositorio inicial creado: ${created.full_name}`, at: new Date().toISOString() });
+      }
+
       targetRepo = created.full_name;
       defaultBranch = created.default_branch || 'main';
+      activeBranch = defaultBranch;
       prUrl = created.html_url || null;
+
+      const [nOwner, nRepo] = targetRepo.split('/');
+      if (!nOwner || !nRepo) throw new Error('Nombre de repositorio inválido devuelto por GitHub.');
+      verifiedFiles = await writeAndVerifyPlanFiles({
+        f,
+        headers,
+        owner: nOwner,
+        repo: nRepo,
+        branch: defaultBranch,
+        files: input.plan.filesToCreateOrUpdate,
+        stageLog,
+      });
     } else {
-      // existing_repo: inspect default branch SHA, create backup branch + PR branch + PR
+      // existing_repo: inspect default branch SHA, create backup branch + PR branch + write + verify + PR
       const [owner, repo] = targetRepo.split('/');
       const repoRes = await f(`https://api.github.com/repos/${owner}/${repo}`, { headers });
       if (!repoRes.ok) throw new Error(`Repositorio no accesible (HTTP ${repoRes.status}).`);
@@ -640,6 +949,7 @@ export async function executeAutoinstallPlan(input: {
       if (!createBackupRes.ok) {
         throw new Error(`No se pudo crear la rama de respaldo ${backupBranch} (HTTP ${createBackupRes.status}).`);
       }
+      stageLog.push({ stage: 'backup_branch', status: 'ok', detail: backupBranch, at: new Date().toISOString() });
 
       const createBranchRes = await f(`https://api.github.com/repos/${owner}/${repo}/git/refs`, {
         method: 'POST',
@@ -649,32 +959,17 @@ export async function executeAutoinstallPlan(input: {
       if (!createBranchRes.ok) {
         throw new Error(`No se pudo crear la rama de instalación ${activeBranch} (HTTP ${createBranchRes.status}).`);
       }
+      stageLog.push({ stage: 'install_branch', status: 'ok', detail: activeBranch, at: new Date().toISOString() });
 
-      for (const file of input.plan.filesToCreateOrUpdate) {
-        let existingSha: string | undefined;
-        const getFileRes = await f(
-          `https://api.github.com/repos/${owner}/${repo}/contents/${file.path}?ref=${encodeURIComponent(activeBranch)}`,
-          { headers },
-        );
-        if (getFileRes.ok) {
-          const existingJson = (await getFileRes.json()) as { sha?: string };
-          existingSha = existingJson.sha;
-        }
-        const putRes = await f(`https://api.github.com/repos/${owner}/${repo}/contents/${file.path}`, {
-          method: 'PUT',
-          headers,
-          body: JSON.stringify({
-            message: `chore(nova): configurar ${file.path}`,
-            content: Buffer.from(file.content, 'utf8').toString('base64'),
-            branch: activeBranch,
-            ...(existingSha ? { sha: existingSha } : {}),
-          }),
-        });
-        if (!putRes.ok) {
-          const errText = await putRes.text();
-          throw new Error(`Error escribiendo ${file.path} (HTTP ${putRes.status}): ${errText.slice(0, 160)}`);
-        }
-      }
+      verifiedFiles = await writeAndVerifyPlanFiles({
+        f,
+        headers,
+        owner,
+        repo,
+        branch: activeBranch,
+        files: input.plan.filesToCreateOrUpdate,
+        stageLog,
+      });
 
       const prRes = await f(`https://api.github.com/repos/${owner}/${repo}/pulls`, {
         method: 'POST',
@@ -683,15 +978,17 @@ export async function executeAutoinstallPlan(input: {
           title: 'chore: integrar NOVA Autonomous Actions',
           head: activeBranch,
           base: defaultBranch,
-          body: `Instalación automática verificada por NOVA.\n\n- Respaldo previo: \`${backupBranch}\`\n- Ejecución posterior: 100% autónoma en GitHub Actions.\n- Alojamiento detectado: **${input.detection.detectedHost}** (${input.detection.verificationLevel}).`,
+          body: `Instalación automática verificada por NOVA.\n\n- Plan SHA-256: \`${expectedHash.slice(0, 16)}\`\n- Respaldo previo: \`${backupBranch}\`\n- Archivos verificados: ${verifiedFiles.map((p) => `\`${p}\``).join(', ')}\n- Ejecución posterior: 100% autónoma en GitHub Actions.\n- Alojamiento detectado: **${input.detection.detectedHost}** (${input.detection.verificationLevel}).`,
         }),
       });
       if (!prRes.ok) {
         const errText = await prRes.text();
+        stageLog.push({ stage: 'open_pr', status: 'failed', detail: `HTTP ${prRes.status}`, at: new Date().toISOString() });
         throw new Error(`No se pudo abrir el Pull Request (HTTP ${prRes.status}): ${errText.slice(0, 160)}`);
       }
       const prJson = (await prRes.json()) as { html_url?: string };
       prUrl = prJson.html_url || null;
+      stageLog.push({ stage: 'open_pr', status: 'ok', detail: prUrl || 'PR abierto', at: new Date().toISOString() });
     }
 
     const managedHashes: Record<string, string> = {};
@@ -730,11 +1027,12 @@ export async function executeAutoinstallPlan(input: {
 
     db.prepare(`
       UPDATE operation_records
-      SET installation_id = ?, status = 'success', result_json = ?, completed_at = ?
+      SET installation_id = ?, status = 'success', result_json = ?, stage_log_json = ?, completed_at = ?
       WHERE id = ? AND owner_id = ?
     `).run(
       installationId,
-      JSON.stringify({ targetRepo, backupBranch, activeBranch, prUrl }),
+      JSON.stringify({ targetRepo, backupBranch, activeBranch, prUrl, verifiedFiles }),
+      JSON.stringify(stageLog),
       doneAt,
       opId,
       ownerId,
@@ -744,8 +1042,8 @@ export async function executeAutoinstallPlan(input: {
       ownerId,
       actor: ownerId,
       action: `autoinstall_${input.plan.mode}`,
-      summary: `Instalación ${input.plan.mode} verificada en ${targetRepo}.`,
-      details: { operationId: opId, installationId, backupBranch, activeBranch, prUrl },
+      summary: `Instalación ${input.plan.mode} verificada (${verifiedFiles.length} archivos) en ${targetRepo}.`,
+      details: { operationId: opId, installationId, planHash: expectedHash, backupBranch, activeBranch, prUrl, verifiedFiles },
     });
 
     return {
@@ -756,23 +1054,25 @@ export async function executeAutoinstallPlan(input: {
       backupBranch,
       activeBranch,
       prUrl,
+      verifiedFiles,
+      stageLog,
       message:
-        input.plan.mode === 'existing_repo'
-          ? `Pull Request creado con respaldo previo (${backupBranch}).`
-          : `Operación ${input.plan.mode} verificada en ${targetRepo}.`,
+        input.plan.mode === 'existing_repo' || input.plan.mode === 'fork'
+          ? `Pull Request creado y ${verifiedFiles.length} archivo(s) verificados en ${targetRepo} (respaldo: ${backupBranch}).`
+          : `Repositorio ${targetRepo} creado con ${verifiedFiles.length} archivo(s) verificados.`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const doneAt = new Date().toISOString();
     db.prepare(`
-      UPDATE operation_records SET status = 'failed', result_json = ?, completed_at = ? WHERE id = ? AND owner_id = ?
-    `).run(JSON.stringify({ error: msg }), doneAt, opId, ownerId);
+      UPDATE operation_records SET status = 'failed', result_json = ?, stage_log_json = ?, completed_at = ? WHERE id = ? AND owner_id = ?
+    `).run(JSON.stringify({ error: msg }), JSON.stringify(stageLog), doneAt, opId, ownerId);
     appendChainedAudit({
       ownerId,
       actor: ownerId,
       action: 'autoinstall_failed',
       summary: `Fallo verificado en autoinstall (${input.plan.mode}): ${msg}`,
-      details: { operationId: opId, error: msg },
+      details: { operationId: opId, planHash: expectedHash, stageLog, error: msg },
     });
     throw err;
   }

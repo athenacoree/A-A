@@ -58,7 +58,7 @@ type NavView =
 
 const NAV_ITEMS: Array<{ id: NavView; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'inicio', label: 'Inicio', icon: LayoutDashboard },
-  { id: 'turbo', label: 'NOVA TURBO', icon: Zap },
+  { id: 'turbo', label: 'A!!A TURBO', icon: Zap },
   { id: 'proyectos', label: 'Proyectos', icon: FolderGit2 },
   { id: 'arquitectura', label: 'Arquitectura', icon: GitBranch },
   { id: 'rendimiento', label: 'Rendimiento', icon: Activity },
@@ -113,6 +113,7 @@ export default function App() {
   });
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authPasscode, setAuthPasscode] = useState('');
+  const [authBootstrapToken, setAuthBootstrapToken] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -142,18 +143,27 @@ export default function App() {
         ? { Authorization: `Bearer ${adminToken}` }
         : {};
       const [ovRes, prRes, authRes] = await Promise.all([
-        fetch('/api/overview'),
-        fetch('/api/projects'),
+        fetch('/api/overview', { headers: authHeaders }),
+        fetch('/api/projects', { headers: authHeaders }),
         fetch('/api/auth/status', { headers: authHeaders }),
       ]);
       const ovData = (await ovRes.json()) as SystemOverview;
-      const prData = (await prRes.json()) as ProjectRecord[];
+      setOverview(ovData);
+
       if (authRes.ok) {
         const aData = (await authRes.json()) as AuthStatus;
         setAuthStatus(aData);
       }
 
-      setOverview(ovData);
+      if (prRes.status === 401) {
+        setProjects([]);
+        setSamples([]);
+        setAuditLogs([]);
+        return;
+      }
+
+      const prRaw = await prRes.json();
+      const prData = Array.isArray(prRaw) ? (prRaw as ProjectRecord[]) : [];
       setProjects(prData);
 
       const chosenId =
@@ -165,7 +175,7 @@ export default function App() {
 
       if (chosenId) {
         setActiveProjectId(chosenId);
-        const detailRes = await fetch(`/api/projects/${chosenId}`);
+        const detailRes = await fetch(`/api/projects/${chosenId}`, { headers: authHeaders });
         if (detailRes.ok) {
           const detail = (await detailRes.json()) as {
             project: ProjectRecord;
@@ -221,7 +231,11 @@ export default function App() {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ passcode: authPasscode }),
+      body: JSON.stringify(
+        authStatus.initialized
+          ? { passcode: authPasscode }
+          : { passcode: authPasscode, bootstrapToken: authBootstrapToken || undefined },
+      ),
     });
     const data = (await res.json()) as { token?: string; status?: AuthStatus; error?: string };
     if (!res.ok || !data.token) {
@@ -231,6 +245,7 @@ export default function App() {
     setAdminToken(data.token);
     if (data.status) setAuthStatus(data.status);
     setAuthPasscode('');
+    setAuthBootstrapToken('');
     setShowAuthModal(false);
     setNotice({
       kind: 'ok',
@@ -594,9 +609,11 @@ export default function App() {
       const badBody = firstInput
         ? { [firstInput.name]: firstInput.type === 'string' ? 12345 : 'PAYLOAD_TIPO_INVALIDO' }
         : { malformed: true };
+      const headers = new Headers(invalidPayload ? { 'Content-Type': 'application/json' } : {});
+      if (adminToken) headers.set('Authorization', `Bearer ${adminToken}`);
       const res = await fetch(`/api/projects/${activeProject.id}/invoke/${moduleId}`, {
         method: invalidPayload ? 'POST' : 'GET',
-        headers: invalidPayload ? { 'Content-Type': 'application/json' } : undefined,
+        headers,
         body: invalidPayload ? JSON.stringify(badBody) : undefined,
       });
       const data = await res.json();
@@ -633,10 +650,10 @@ export default function App() {
     });
   };
 
-  if (loading || !overview || !activeProject) {
+  if (loading || !overview) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B1120] text-slate-600 dark:text-slate-300 text-sm">
-        Inicializando NOVA CORE, NOVA TURBO y adaptadores de runtime...
+        Inicializando A!!A, TURBO y adaptadores de runtime...
       </div>
     );
   }
@@ -653,7 +670,7 @@ export default function App() {
       >
         <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <span className="font-display font-bold text-lg tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-            NOVA
+            A!!A
           </span>
           <button
             onClick={() => setMobileNavOpen(false)}
@@ -670,15 +687,20 @@ export default function App() {
               Proyecto Activo
             </label>
             <select
-              value={activeProject.id}
+              value={activeProject?.id || ''}
+              disabled={!activeProject}
               onChange={(e) => void refreshData(e.target.value)}
-              className="w-full px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 truncate"
+              className="w-full px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md text-slate-900 dark:text-slate-100 truncate disabled:opacity-60"
             >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
+              {activeProject ? (
+                projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))
+              ) : (
+                <option value="">Inicia sesión para ver tus proyectos</option>
+              )}
             </select>
           </div>
           <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 dark:bg-slate-900 rounded-md">
@@ -750,7 +772,7 @@ export default function App() {
             </span>
           </button>
           <div>
-            {activeProject.turboState.aiOptionalEnabled
+            {activeProject?.turboState.aiOptionalEnabled
               ? 'Modo: Determinista + IA Opcional'
               : 'Modo: 100% Determinista'}
           </div>
@@ -775,7 +797,9 @@ export default function App() {
             <div className="text-sm text-slate-500 dark:text-slate-400 truncate">
               <span>Proyectos</span>
               <span className="mx-2">/</span>
-              <span className="text-slate-700 dark:text-slate-200">{activeProject.name}</span>
+              <span className="text-slate-700 dark:text-slate-200">
+                {activeProject ? activeProject.name : 'Sesión bloqueada'}
+              </span>
               <span className="mx-2">/</span>
               <span className="font-medium text-slate-900 dark:text-white">{currentNavLabel}</span>
             </div>
@@ -791,12 +815,16 @@ export default function App() {
               {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
             <button
-              onClick={() => void handleRunProfile(3)}
+              onClick={() => (activeProject ? void handleRunProfile(3) : setShowAuthModal(true))}
               disabled={busyAction !== null}
               className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Play className="w-3.5 h-3.5" />
-              {busyAction === 'profile' ? 'Midiendo...' : 'Ejecutar Diagnóstico'}
+              {activeProject ? <Play className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+              {!activeProject
+                ? 'Desbloquear Panel'
+                : busyAction === 'profile'
+                  ? 'Midiendo...'
+                  : 'Ejecutar Diagnóstico'}
             </button>
           </div>
         </header>
@@ -819,7 +847,60 @@ export default function App() {
 
         {/* Active View Content */}
         <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {uiMode === 'guiado' && view === 'inicio' && (
+          {view === 'autoinstall' && (
+            <AutoinstallView adminToken={adminToken} onRequireAuth={() => setShowAuthModal(true)} />
+          )}
+
+          {view === 'plataformas' && <PlatformsAndAuditView />}
+
+          {view === 'operaciones' && (
+            <OperationsSuiteView adminToken={adminToken} onRequireAuth={() => setShowAuthModal(true)} />
+          )}
+
+          {!activeProject &&
+            view !== 'autoinstall' &&
+            view !== 'plataformas' &&
+            view !== 'operaciones' && (
+              <section className="max-w-xl mx-auto mt-10 p-8 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-center space-y-4">
+                <Lock className="w-8 h-8 mx-auto text-blue-600 dark:text-blue-400" />
+                <h1 className="font-display text-xl font-semibold text-slate-900 dark:text-white">
+                  {authStatus.initialized
+                    ? 'Tus proyectos están protegidos'
+                    : 'Configuración inicial requerida'}
+                </h1>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {authStatus.initialized
+                    ? 'Por privacidad y aislamiento por propietario, el código fuente, versiones, diagnósticos e historial requieren autenticación administrativa. También puedes usar Autoinstall GitHub o Web y Plataformas directamente.'
+                    : authStatus.setupBlockedReason ||
+                      'Define la contraseña administrativa inicial (mínimo 8 caracteres) para desbloquear tu espacio privado en NOVA.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthModal(true)}
+                    className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md cursor-pointer"
+                  >
+                    {authStatus.initialized ? 'Desbloquear proyectos' : 'Configurar acceso inicial'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView('autoinstall')}
+                    className="px-4 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                  >
+                    Abrir Autoinstall GitHub
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView('plataformas')}
+                    className="px-4 py-2 text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md cursor-pointer"
+                  >
+                    Web y Plataformas
+                  </button>
+                </div>
+              </section>
+            )}
+
+          {activeProject && uiMode === 'guiado' && view === 'inicio' && (
             <GuidedModeView
               activeProject={activeProject}
               busyAction={busyAction}
@@ -834,7 +915,7 @@ export default function App() {
             />
           )}
 
-          {((uiMode === 'avanzado' && view === 'inicio') || view === 'turbo') && (
+          {activeProject && ((uiMode === 'avanzado' && view === 'inicio') || view === 'turbo') && (
             <OverviewAndTurbo
               mode={view}
               project={activeProject}
@@ -856,17 +937,7 @@ export default function App() {
             />
           )}
 
-          {view === 'autoinstall' && (
-            <AutoinstallView adminToken={adminToken} onRequireAuth={() => setShowAuthModal(true)} />
-          )}
-
-          {view === 'plataformas' && <PlatformsAndAuditView />}
-
-          {view === 'operaciones' && (
-            <OperationsSuiteView adminToken={adminToken} onRequireAuth={() => setShowAuthModal(true)} />
-          )}
-
-          {(view === 'proyectos' || view === 'arquitectura') && (
+          {activeProject && (view === 'proyectos' || view === 'arquitectura') && (
             <ProjectsAndArch
               mode={view}
               projects={projects}
@@ -882,7 +953,7 @@ export default function App() {
             />
           )}
 
-          {(view === 'rendimiento' || view === 'optimizaciones') && (
+          {activeProject && (view === 'rendimiento' || view === 'optimizaciones') && (
             <ProfilerAndOptimize
               mode={view}
               project={activeProject}
@@ -904,10 +975,11 @@ export default function App() {
             />
           )}
 
-          {(view === 'comparador' ||
-            view === 'despliegues' ||
-            view === 'historial' ||
-            view === 'seguridad') && (
+          {activeProject &&
+            (view === 'comparador' ||
+              view === 'despliegues' ||
+              view === 'historial' ||
+              view === 'seguridad') && (
             <CompareDeployHistory
               mode={view}
               project={activeProject}
@@ -944,8 +1016,8 @@ export default function App() {
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {authStatus.initialized
-                      ? 'Introduce la clave administrativa para ejecutar mutaciones, despliegues y lecturas de archivos.'
-                      : 'Primera ejecución: define una clave (mínimo 6 caracteres) para proteger las rutas administrativas.'}
+                      ? 'Introduce la clave administrativa para acceder a tus proyectos, despliegues y archivos.'
+                      : 'Primera ejecución: define una clave (mínimo 8 caracteres) para proteger las rutas administrativas.'}
                   </p>
                 </div>
               </div>
@@ -961,6 +1033,28 @@ export default function App() {
               </button>
             </div>
 
+            {!authStatus.initialized && authStatus.publicSetupLocked && (
+              <div className="p-3 text-xs bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 rounded-md text-amber-800 dark:text-amber-200">
+                {authStatus.setupBlockedReason}
+              </div>
+            )}
+
+            {!authStatus.initialized && authStatus.bootstrapTokenRequired && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Token de bootstrap (NOVA_BOOTSTRAP_TOKEN)
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={authBootstrapToken}
+                  onChange={(e) => setAuthBootstrapToken(e.target.value)}
+                  placeholder="Secreto configurado en el servidor"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white"
+                />
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Clave administrativa
@@ -968,11 +1062,11 @@ export default function App() {
               <input
                 type="password"
                 required
-                minLength={authStatus.initialized ? 1 : 6}
+                minLength={authStatus.initialized ? 1 : 8}
                 autoFocus
                 value={authPasscode}
                 onChange={(e) => setAuthPasscode(e.target.value)}
-                placeholder={authStatus.initialized ? '••••••••' : 'Mínimo 6 caracteres'}
+                placeholder={authStatus.initialized ? '••••••••' : 'Mínimo 8 caracteres'}
                 className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white"
               />
             </div>
@@ -996,7 +1090,8 @@ export default function App() {
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg cursor-pointer"
+                disabled={!authStatus.initialized && Boolean(authStatus.publicSetupLocked)}
+                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-40 rounded-lg cursor-pointer"
               >
                 {authStatus.initialized ? 'Desbloquear' : 'Guardar y Desbloquear'}
               </button>
